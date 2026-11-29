@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Butterfly — European Power Grid What-If Machine</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Control Room Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="32" height="32">
+            <defs>
+              <linearGradient id="bfBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8" />
+                <stop offset="55%" stop-color="#10b981" />
+                <stop offset="100%" stop-color="#f59e0b" />
+              </linearGradient>
+            </defs>
+            <path d="M18 18 C11 6, 2 7, 4 17 C5 22, 12 22, 18 18 Z" fill="url(#bfBrandGrad)" opacity="0.95"/>
+            <path d="M18 18 C25 6, 34 7, 32 17 C31 22, 24 22, 18 18 Z" fill="url(#bfBrandGrad)" opacity="0.95"/>
+            <path d="M18 18 C12 21, 7 29, 12 31 C15 32, 17 26, 18 18 Z" fill="#38bdf8" opacity="0.85"/>
+            <path d="M18 18 C24 21, 29 29, 24 31 C21 32, 19 26, 18 18 Z" fill="#f59e0b" opacity="0.85"/>
+            <circle cx="18" cy="18" r="2.2" fill="#f8fafc"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1>Butterfly</h1>
+            <span class="brand-pill">EU GRID WHAT-IF MACHINE</span>
+          </div>
+          <p class="brand-sub">F13 Espresso Interactive Vectors · ClickHouse 20.69B Sensor Telemetry · Tavily Context</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="telemetry-pill" id="clickhouse-telemetry-pill" title="Click to inspect ClickHouse SQL query">
+          <span class="status-dot dot-live" id="ch-dot"></span>
+          <span class="telemetry-main" id="ch-engine-label">ClickHouse Engine: — ms</span>
+          <span class="telemetry-sep">·</span>
+          <span class="telemetry-sub" id="ch-rows-label">20.69B table</span>
+          <span class="cache-chip hidden" id="ch-cache-chip">Cache</span>
+        </div>
+        <button type="button" class="btn-ghost" id="toggle-sql-btn" aria-expanded="false">
+          SQL Console
+        </button>
+      </div>
+    </header>
+
+    <!-- Scenario Episode Switcher Bar -->
+    <section class="scenario-bar" aria-label="Historical European Weather Scenarios">
+      <div class="scenario-pills" id="scenario-pills">
+        <!-- Populated by JS -->
+      </div>
+      <div class="scenario-headline" id="impact-headline">
+        Loading ClickHouse European weather episode…
+      </div>
+    </section>
+
+    <!-- Collapsible ClickHouse SQL Console -->
+    <section class="sql-drawer hidden" id="sql-drawer" aria-label="ClickHouse SQL Console">
+      <div class="sql-drawer-header">
+        <div class="sql-drawer-meta">
+          <span class="badge-ch">ClickHouse Playground · environmental.sensors (20.69B rows)</span>
+          <span class="sql-stats" id="sql-stats-text">—</span>
+        </div>
+        <div class="sql-drawer-actions">
+          <button type="button" class="btn-accent-sm" id="rerun-clickhouse-btn">Re-run Live on ClickHouse</button>
+          <button type="button" class="btn-ghost-sm" id="close-sql-btn">Close</button>
+        </div>
+      </div>
+      <pre class="sql-code" id="sql-code-block">-- Loading ClickHouse SQL…</pre>
+    </section>
+
+    <!-- Live KPI Telemetry Strip -->
+    <section class="kpi-strip" aria-label="Live European Grid KPIs">
+      <article class="kpi-card" id="kpi-price-card">
+        <div class="kpi-top">
+          <span class="kpi-label">Wholesale Clearing Price</span>
+          <span class="kpi-delta" id="kpi-price-delta">Baseline</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-price-val">—</span>
+          <span class="kpi-unit">€/MWh</span>
+        </div>
+        <div class="kpi-foot" id="kpi-price-foot">Marginal unit: —</div>
+      </article>
+
+      <article class="kpi-card" id="kpi-carbon-card">
+        <div class="kpi-top">
+          <span class="kpi-label">Grid Carbon Intensity</span>
+          <span class="kpi-delta" id="kpi-carbon-delta">Baseline</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-carbon-val">—</span>
+          <span class="kpi-unit">gCO₂/kWh</span>
+        </div>
+        <div class="kpi-foot" id="kpi-carbon-foot">— tCO₂/h</div>
+      </article>
+
+      <article class="kpi-card" id="kpi-reserve-card">
+        <div class="kpi-top">
+          <span class="kpi-label">Reserve Margin &amp; Load</span>
+          <span class="kpi-delta" id="kpi-reserve-delta">Baseline</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-reserve-val">—</span>
+          <span class="kpi-unit">GW</span>
+        </div>
+        <div class="kpi-foot" id="kpi-reserve-foot">Demand — GW · DE Net Import — GW</div>
+      </article>
+
+      <article class="kpi-card kpi-freq-card" id="kpi-freq-card">
+        <div class="kpi-top">
+          <span class="kpi-label">Continental Grid Frequency</span>
+          <span class="stress-badge stress-balanced" id="kpi-stress-badge">Nominal</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-freq-val">50.00</span>
+          <span class="kpi-unit">Hz</span>
+        </div>
+        <div class="freq-gauge" aria-hidden="true">
+          <div class="freq-zone-crit"></div>
+          <div class="freq-zone-warn"></div>
+          <div class="freq-zone-ok"></div>
+          <div class="freq-nominal-tick" title="50.00 Hz nominal"></div>
+          <div class="freq-needle" id="freq-needle" style="left: 72%"></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Shock Presets + Global 2D Vector <-> 3D Realistic X-Ray Control -->
+    <section class="control-ribbon">
+      <div class="shock-group">
+        <span class="ribbon-label">1-Click Grid Shocks:</span>
+        <div class="shock-buttons" id="shock-buttons">
+          <!-- Populated by JS -->
+        </div>
+      </div>
+
+      <div class="xray-group">
+        <span class="ribbon-label">Espresso X-Ray:</span>
+        <span class="xray-end-label">2D Vector</span>
+        <input
+          type="range"
+          id="xray-slider"
+          class="xray-slider"
+          min="0"
+          max="100"
+          value="18"
+          aria-label="Blend between 2D Espresso Vector SVG and 3D Realistic Photo"
+        />
+        <span class="xray-end-label">3D Photo</span>
+        <span class="xray-pct" id="xray-pct-label">18%</span>
+      </div>
+    </section>
+
+    <!-- Main Split Control Room Stage -->
+    <main class="main-stage">
+      <!-- Left Hero: Espresso Europe Map + Animated SVG Power-Flow Overlay -->
+      <section class="panel map-panel">
+        <div class="panel-header">
+          <div>
+            <h2>European Interconnector Map</h2>
+            <p class="panel-sub">
+              Live cross-border power-flow arcs projected onto the F13 Espresso Vector Map · Click any country to inspect
+            </p>
+          </div>
+          <div class="map-legend">
+            <span class="leg-item"><i class="leg-dot leg-clean"></i>Clean / Balanced</span>
+            <span class="leg-item"><i class="leg-dot leg-amber"></i>Heavy Load</span>
+            <span class="leg-item"><i class="leg-dot leg-crimson"></i>Grid Stress</span>
+          </div>
+        </div>
+
+        <div class="map-viewport" id="europe-map-stage">
+          <div class="loading-placeholder">Mounting F13 Espresso Map of Europe…</div>
+        </div>
+
+        <div class="country-inspector" id="country-inspector">
+          <div class="inspector-primary">
+            <span class="inspector-flag" id="insp-country-name">Germany</span>
+            <span class="inspector-status-pill" id="insp-country-status">Balanced</span>
+            <span class="inspector-balance" id="insp-country-balance">Net 0.0 GW</span>
+          </div>
+          <div class="inspector-note" id="insp-country-note">Select a country on the map to highlight its live cross-border flows.</div>
+          <div class="inspector-flows" id="insp-country-flows"></div>
+        </div>
+      </section>
+
+      <!-- Right Column: Clickable Espresso Vector Power Plant Fleet -->
+      <section class="panel fleet-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Interactive Power Plant Fleet</h2>
+            <p class="panel-sub">Click any Espresso plant to <strong>Shut Down / Restore</strong> or drag sliders (0–150%)</p>
+          </div>
+          <span class="asset-badge" id="espresso-asset-badge">Espresso Vectors</span>
+        </div>
+
+        <div class="plant-grid" id="plant-grid">
+          <!-- 5 clickable Espresso plant cards populated by JS -->
+        </div>
+
+        <!-- Auto-Dispatched Coal / Lignite Backup Reserve Bar -->
+        <div class="coal-reserve-box" id="coal-reserve-box">
+          <div class="coal-head">
+            <div class="coal-title-group">
+              <span class="coal-dot" id="coal-dot"></span>
+              <strong>Coal / Lignite Strategic Backup</strong>
+              <span class="coal-tag">Auto-Dispatched · €145/MWh · 980 gCO₂/kWh</span>
+            </div>
+            <span class="coal-gw" id="coal-gw-val">0.0 / 19.5 GW</span>
+          </div>
+          <div class="coal-meter-track">
+            <div class="coal-meter-fill" id="coal-meter-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Analytical Deck -->
+    <section class="bottom-deck">
+      <!-- Left: On-Demand Live F13 Espresso Stacked-Bar Mix Chart -->
+      <section class="panel chart-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Baseline vs Simulated Energy Mix (GW)</h2>
+            <p class="panel-sub">Instant telemetry + on-demand F13 Espresso stacked-bar SVG generation</p>
+          </div>
+          <button type="button" class="btn-primary" id="generate-espresso-chart-btn">
+            Generate Live Espresso Mix Chart
+          </button>
+        </div>
+
+        <!-- Instant live visual comparison bars -->
+        <div class="live-mix-bars" id="live-mix-bars"></div>
+
+        <!-- Live Espresso Generated SVG Container -->
+        <div class="espresso-chart-wrap" id="espresso-chart-wrap">
+          <div class="espresso-chart-meta">
+            <span id="espresso-chart-status">Click “Generate Live Espresso Mix Chart” to render your current GW mix as a live F13 Espresso vector chart.</span>
+            <span class="chart-latency-pill hidden" id="espresso-chart-latency"></span>
+          </div>
+          <div class="espresso-chart-canvas" id="espresso-chart-canvas"></div>
+          <details class="prompt-details hidden" id="espresso-chart-prompt-box">
+            <summary>Inspect exact Espresso chart prompt</summary>
+            <code id="espresso-chart-prompt-text"></code>
+          </details>
+        </div>
+      </section>
+
+      <!-- Right: ClickHouse Weather Telemetry + Tavily Live Context -->
+      <section class="panel context-panel">
+        <div class="panel-header">
+          <div>
+            <h2>ClickHouse Sensor Weather &amp; Live Grid Context</h2>
+            <p class="panel-sub" id="weather-episode-sub">Historical European weather grounding from environmental.sensors</p>
+          </div>
+          <button type="button" class="btn-ghost-sm" id="refresh-tavily-btn">Refresh Context</button>
+        </div>
+
+        <!-- 4 Regional Weather Cards from ClickHouse -->
+        <div class="weather-grid" id="weather-grid">
+          <!-- Populated by JS -->
+        </div>
+
+        <!-- Tavily Real-World Context Briefing -->
+        <div class="tavily-box">
+          <div class="tavily-head">
+            <span class="tavily-badge">Tavily Live Grid Context</span>
+            <span class="tavily-source-meta" id="tavily-meta">—</span>
+          </div>
+          <ul class="tavily-bullets" id="tavily-bullets">
+            <li>Loading real-world European grid context…</li>
+          </ul>
+          <div class="tavily-links" id="tavily-links"></div>
+        </div>
+      </section>
+    </section>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

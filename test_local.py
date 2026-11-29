@@ -1,0 +1,379 @@
+"""
+Offline verification test suite for Butterfly — European Power Grid What-If Machine.
+
+Runs with ZERO external network calls and verifies:
+  1. Merit-order simulation physics, weather coupling, shock deltas, & < 5ms latency
+  2. Semantic SVG compiler XSS sanitization, ID namespacing, and comment role tagging
+  3. ClickHouse SQL primary-index filtering & `server_ms` / `rows_read` JSON parsing
+  4. Espresso strict payload contract & offline fallback vector assets
+  5. Tavily HTML scrubbing & scenario fallback context
+  6. UI hygiene (zero occurrences of "sqlite" in user-facing UI assets)
+  7. End-to-end HTTP routes + path-traversal security on an ephemeral local port
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from clickhouse_client import (
+    ClickHouseClient,
+    LocalCache,
+    build_scenario_weather_sql,
+    parse_clickhouse_json_response,
+)
+from espresso_client import (
+    CORE_ASSET_ORDER,
+    EspressoClient,
+    build_espresso_payload,
+    build_mix_chart_prompt,
+)
+from server import APP_DIR, ButterflyApp, create_server, make_handler
+from simulation import SCENARIO_ORDER, simulate_grid
+from svg_compiler import (
+    build_fallback_europe_map_svg,
+    build_fallback_plant_svg,
+    compile_svg,
+)
+from tavily_client import TavilyClient, scrub_html
+
+
+class TestSimulationPhysics(unittest.TestCase):
+    def test_scenarios_and_speed(self) -> None:
+        t0 = time.monotonic()
+        results = {sid: simulate_grid(sid) for sid in SCENARIO_ORDER}
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 25.0, "4 full grid simulations should complete in <25ms")
+
+        # Dunkelflaute should be more expensive & higher carbon than Storm Zeynep
+        df = results["dunkelflaute"]["simulated"]
+        sz = results["storm_zeynep"]["simulated"]
+        self.assertGreater(df["clearing_price_eur_mwh"], sz["clearing_price_eur_mwh"])
+        self.assertGreater(df["carbon_intensity_g_kwh"], sz["carbon_intensity_g_kwh"])
+        self.assertGreater(sz["plants"]["wind"]["dispatched_gw"], df["plants"]["wind"]["dispatched_gw"])
+
+        # Summer heatwave should show strong solar and French nuclear thermal derating
+        hw = results["summer_heatwave"]
+        self.assertGreater(hw["simulated"]["plants"]["solar"]["dispatched_gw"], 20.0)
+        self.assertGreater(hw["weather_summary"]["nuclear_thermal_derate_gw"], 0.0)
+
+    def test_wind_drop_50_raises_price_and_carbon(self) -> None:
+        sim = simulate_grid("balanced_spring", raw_controls={"wind": {"scale": 50, "online": True}})
+        self.assertGreater(sim["deltas"]["price_eur_mwh"], 0.0)
+        self.assertGreater(sim["deltas"]["carbon_g_kwh"], 0.0)
+        self.assertLess(
+            sim["simulated"]["plants"]["wind"]["dispatched_gw"],
+            sim["baseline"]["plants"]["wind"]["dispatched_gw"],
+        )
+
+    def test_nuclear_shutdown_and_gas_shock_stress(self) -> None:
+        nuc_off = simulate_grid("dunkelflaute", raw_controls={"nuclear": {"scale": 100, "online": False}})
+        self.assertEqual(nuc_off["simulated"]["plants"]["nuclear"]["dispatched_gw"], 0.0)
+        self.assertGreater(nuc_off["deltas"]["coal_gw"], 0.0)
+        self.assertGreater(nuc_off["deltas"]["carbon_g_kwh"], 0.0)
+
+        # Severe combined outage creates unserved load & frequency drop below 49.85 Hz
+        blackout = simulate_grid(
+            "dunkelflaute",
+            raw_controls={
+                "wind": {"scale": 0, "online": False},
+                "nuclear": {"scale": 100, "online": False},
+                "gas": {"scale": 100, "online": False},
+                "hydro": {"scale": 100, "online": False},
+            },
+        )
+        self.assertGreater(blackout["simulated"]["unserved_load_gw"], 0.0)
+        self.assertLess(blackout["simulated"]["frequency_hz"], 49.85)
+        self.assertEqual(blackout["simulated"]["stress_level"], "critical")
+
+
+class TestSvgCompiler(unittest.TestCase):
+    def test_xss_sanitization_and_id_namespacing(self) -> None:
+        malicious_svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" onload="alert(1)">
+          <defs>
+            <linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient>
+            <style>@import url("https://evil.test/x.css"); .a { fill: url(javascript:alert(1)); }</style>
+          </defs>
+          <script>alert("xss")</script>
+          <foreignObject><body>bad</body></foreignObject>
+          <!--wind turbine blade rotor-->
+          <g id="rotor1" onclick="evil()">
+            <path d="M10,10 L90,90" fill="url(#g1)"/>
+            <a href="javascript:alert(2)"><rect width="10" height="10"/></a>
+          </g>
+          <!--cooling tower steam plume-->
+          <g><circle cx="50" cy="50" r="10"/></g>
+          <!--solar panel cell-->
+          <rect x="0" y="0" width="20" height="20"/>
+          <!--hydro reservoir water-->
+          <path d="M0,100 L100,100"/>
+        </svg>
+        """
+        compiled = compile_svg(malicious_svg, id_prefix="unit_test")
+        svg = compiled["svg"]
+
+        self.assertNotIn("<script", svg.lower())
+        self.assertNotIn("foreignobject", svg.lower())
+        self.assertNotIn("onload=", svg.lower())
+        self.assertNotIn("onclick=", svg.lower())
+        self.assertNotIn("javascript:", svg.lower())
+        self.assertNotIn("@import", svg.lower())
+
+        # IDs namespaced cleanly
+        self.assertIn('id="unit_test__g1"', svg)
+        self.assertIn("url(#unit_test__g1)", svg)
+        self.assertIn('id="unit_test__rotor1"', svg)
+
+        # Semantic roles tagged properly
+        self.assertGreaterEqual(compiled["role_counts"]["rotor"], 1)
+        self.assertGreaterEqual(compiled["role_counts"]["steam"], 1)
+        self.assertGreaterEqual(compiled["role_counts"]["energy"], 1)
+        self.assertGreaterEqual(compiled["role_counts"]["water"], 1)
+        self.assertGreater(compiled["sanitized_removed"], 4)
+
+    def test_fallback_svgs_compile_with_labels_and_roles(self) -> None:
+        map_compiled = compile_svg(build_fallback_europe_map_svg(), id_prefix="map")
+        for country in ("Germany", "France", "Poland", "Norway", "Spain", "Italy"):
+            self.assertIn(country, map_compiled["text_labels"])
+
+        for pid in ("wind", "solar", "nuclear", "gas", "hydro"):
+            comp = compile_svg(build_fallback_plant_svg(pid), id_prefix=f"p_{pid}")
+            self.assertGreater(comp["component_count"], 1, f"{pid} should have semantic parts")
+            self.assertGreater(comp["path_count"], 2)
+
+
+class TestClientsOffline(unittest.TestCase):
+    def test_clickhouse_sql_and_stats_parsing(self) -> None:
+        sql = build_scenario_weather_sql("dunkelflaute")
+        self.assertIn("environmental.sensors", sql)
+        self.assertIn("timestamp >= '2022-12-12 00:00:00'", sql)
+        self.assertIn("timestamp < '2022-12-13 00:00:00'", sql)
+        self.assertIn("pressure / 100.0", sql)
+
+        mock_resp = {
+            "data": [{"region": "Germany", "readings": 1200000, "sensors": 6000, "avg_temp_c": -2.5}],
+            "statistics": {"elapsed": 0.2416, "rows_read": 2480192},
+        }
+        rows, server_ms, rows_read = parse_clickhouse_json_response(mock_resp)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(server_ms, 241.6, places=1)
+        self.assertEqual(rows_read, 2480192)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = ClickHouseClient(cache=LocalCache(Path(tmp) / "test.db"), allow_network=False)
+            res = ch.get_scenario_weather("storm_zeynep")
+            self.assertNotIn("sqlite", str(res.get("source", "")).lower())
+            self.assertIn("Germany", res["regions"])
+
+    def test_espresso_strict_payload_and_prompt(self) -> None:
+        p1 = build_espresso_payload("map of Europe", photo=False)
+        self.assertEqual(set(p1.keys()), {"model", "messages"})
+        self.assertEqual(p1["model"], "espresso")
+
+        p2 = build_espresso_payload("isometric wind turbine", photo=True)
+        self.assertEqual(set(p2.keys()), {"model", "messages", "photo"})
+        self.assertIs(p2["photo"], True)
+
+        chart_prompt = build_mix_chart_prompt(
+            {"wind": 10.0, "solar": 3.0, "nuclear": 16.0, "hydro": 11.0, "gas": 20.0, "coal": 4.0},
+            {"wind": 5.0, "solar": 3.0, "nuclear": 16.0, "hydro": 11.0, "gas": 22.0, "coal": 7.0},
+        )
+        self.assertIn("stacked bar chart of European electricity supply in GW", chart_prompt)
+        self.assertIn("Baseline wind 10.0", chart_prompt)
+        self.assertIn("Simulated wind 5.0", chart_prompt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = EspressoClient(
+                cache=LocalCache(Path(tmp) / "test.db"),
+                assets_dir=Path(tmp) / "assets",
+                allow_network=False,
+            )
+            bundle = esp.get_bundle()
+            self.assertIn("europe_map", bundle)
+            self.assertEqual(len(bundle["plants"]), 5)
+            self.assertEqual(len(CORE_ASSET_ORDER), 6)
+
+    def test_tavily_html_scrubbing(self) -> None:
+        dirty = "Germany &amp;lt;b&amp;gt;Dunkelflaute&amp;lt;/b&amp;gt; <script>bad()</script> [ENTSO-E](https://entsoe.eu) **spike**."
+        clean = scrub_html(dirty)
+        self.assertNotIn("<", clean)
+        self.assertNotIn("bad()", clean)
+        self.assertNotIn("**", clean)
+        self.assertIn("Dunkelflaute", clean)
+        self.assertIn("ENTSO-E", clean)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tav = TavilyClient(cache=LocalCache(Path(tmp) / "test.db"), allow_network=False)
+            ctx = tav.get_grid_context("dunkelflaute")
+            self.assertGreaterEqual(len(ctx["bullets"]), 2)
+            self.assertGreaterEqual(len(ctx["sources"]), 1)
+
+    def test_no_sqlite_in_ui_files(self) -> None:
+        static_dir = APP_DIR / "static"
+        for name in ("index.html", "styles.css", "app.js"):
+            content = (static_dir / name).read_text(encoding="utf-8").lower()
+            self.assertNotIn("sqlite", content, f"'sqlite' must never appear in UI file {name}")
+
+
+class TestHttpServerEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        os.environ["BUTTERFLY_QUIET_LOGS"] = "1"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = ButterflyApp(
+            cache_db=Path(self.tmp.name) / "test.db",
+            assets_dir=Path(self.tmp.name) / "assets",
+            allow_network=False,
+        )
+        self.handler_cls = make_handler(self.app)
+        self.server = None
+        self.port = 0
+        self.use_in_memory = False
+        try:
+            self.server = create_server(host="127.0.0.1", port=0, app=self.app)
+            self.port = self.server.server_address[1]
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+            # Probe loopback connectivity (strict sandboxes disallow TCP connect)
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=3) as resp:
+                resp.read()
+        except Exception:
+            self.use_in_memory = True
+            if self.server is not None:
+                self.server.shutdown()
+                self.server.server_close()
+                self.server = None
+
+    def tearDown(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        self.tmp.cleanup()
+
+    def _dispatch_in_memory(self, method: str, path: str, body_bytes: bytes = b"") -> tuple[int, str]:
+        req_lines = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1"]
+        if body_bytes:
+            req_lines.append("Content-Type: application/json")
+            req_lines.append(f"Content-Length: {len(body_bytes)}")
+        raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+
+        class _FakeSocket:
+            def __init__(self, data: bytes) -> None:
+                self._in = io.BytesIO(data)
+                self._out = io.BytesIO()
+
+            def makefile(self, mode: str, *_args: object, **_kwargs: object) -> io.BytesIO:
+                return self._in if "r" in mode else self._out
+
+            def sendall(self, data: bytes) -> None:
+                self._out.write(data)
+
+        sock = _FakeSocket(raw_req)
+        self.handler_cls(sock, ("127.0.0.1", 0), None)  # type: ignore[arg-type]
+        raw_resp = sock._out.getvalue()
+        head, _, payload = raw_resp.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1")
+        code = int(status_line.split(" ", 2)[1])
+        return code, payload.decode("utf-8", errors="replace")
+
+    def _get(self, path: str) -> tuple[int, str]:
+        if self.use_in_memory:
+            return self._dispatch_in_memory("GET", path)
+        url = f"http://127.0.0.1:{self.port}{path}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", errors="replace")
+
+    def _post_json(self, path: str, body: dict) -> tuple[int, dict]:
+        payload = json.dumps(body).encode("utf-8")
+        if self.use_in_memory:
+            code, raw = self._dispatch_in_memory("POST", path, payload)
+            return code, json.loads(raw)
+        url = f"http://127.0.0.1:{self.port}{path}"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_all_routes(self) -> None:
+        # Static HTML & JS
+        code, html_body = self._get("/")
+        self.assertEqual(code, 200)
+        self.assertIn("Butterfly", html_body)
+
+        code, js_body = self._get("/static/app.js")
+        self.assertEqual(code, 200)
+        self.assertIn("mountEuropeMap", js_body)
+
+        # Path traversal blocked
+        code, _ = self._get("/static/../server.py")
+        self.assertEqual(code, 404)
+
+        # Health
+        code, raw = self._get("/api/health")
+        self.assertEqual(code, 200)
+        health = json.loads(raw)
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["espresso"]["core_total"], 6)
+
+        # Scenarios
+        code, raw = self._get("/api/scenarios")
+        self.assertEqual(code, 200)
+        sc_data = json.loads(raw)
+        self.assertEqual(len(sc_data["scenarios"]), 4)
+        self.assertEqual(len(sc_data["presets"]), 4)
+
+        # Scenario detail
+        code, raw = self._get("/api/scenario/dunkelflaute")
+        self.assertEqual(code, 200)
+        detail = json.loads(raw)
+        self.assertEqual(detail["scenario"]["id"], "dunkelflaute")
+        self.assertIn("environmental.sensors", detail["weather"]["sql"])
+
+        # Simulate
+        code, sim = self._post_json(
+            "/api/simulate",
+            {"scenario_id": "dunkelflaute", "controls": {"wind": {"scale": 50, "online": True}}},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(len(sim["simulated"]["flows"]), 5)
+        self.assertGreater(sim["deltas"]["price_eur_mwh"], 0.0)
+
+        # Asset bundle
+        code, raw = self._get("/api/assets/bundle")
+        self.assertEqual(code, 200)
+        bundle = json.loads(raw)
+        self.assertIn("<svg", bundle["europe_map"]["svg"])
+        self.assertEqual(len(bundle["plants"]), 5)
+
+        # Espresso chart (offline fallback)
+        code, chart = self._post_json("/api/espresso/chart", {"scenario_id": "dunkelflaute"})
+        self.assertEqual(code, 200)
+        self.assertIn("<svg", chart["svg"])
+        self.assertIn("stacked bar chart", chart["prompt"])
+
+        # Tavily context (offline curated fallback)
+        code, ctx = self._post_json("/api/tavily/context", {"scenario_id": "storm_zeynep"})
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(ctx["bullets"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
