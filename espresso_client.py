@@ -99,19 +99,24 @@ def build_mix_chart_prompt(
     baseline_gw: dict[str, float],
     simulated_gw: dict[str, float],
 ) -> str:
-    """Build exact data-grounded stacked bar chart prompt for Espresso."""
-    def _v(d: dict[str, float], key: str) -> str:
-        val = float(d.get(key, 0.0))
-        return f"{val:.1f}"
+    """
+    Build exact data-grounded stacked bar chart prompt for Espresso using 5 crisp
+    series (Wind, Solar, Nuclear+Hydro, Gas, Coal) so Gas & Coal are never collapsed
+    into an 'Other' legend bucket.
+    """
+    def _v(d: dict[str, float], key: str) -> float:
+        return round(float(d.get(key, 0.0)), 1)
+
+    b_nh = round(_v(baseline_gw, "nuclear") + _v(baseline_gw, "hydro"), 1)
+    s_nh = round(_v(simulated_gw, "nuclear") + _v(simulated_gw, "hydro"), 1)
 
     return (
-        "stacked bar chart of European electricity supply in GW: "
-        f"Baseline wind {_v(baseline_gw, 'wind')}, solar {_v(baseline_gw, 'solar')}, "
-        f"nuclear {_v(baseline_gw, 'nuclear')}, hydro {_v(baseline_gw, 'hydro')}, "
-        f"gas {_v(baseline_gw, 'gas')}, coal {_v(baseline_gw, 'coal')}; "
-        f"Simulated wind {_v(simulated_gw, 'wind')}, solar {_v(simulated_gw, 'solar')}, "
-        f"nuclear {_v(simulated_gw, 'nuclear')}, hydro {_v(simulated_gw, 'hydro')}, "
-        f"gas {_v(simulated_gw, 'gas')}, coal {_v(simulated_gw, 'coal')}"
+        "stacked bar chart titled 'German Electricity Supply Mix (GW): Baseline vs What-If' "
+        "with 5 series: "
+        f"Baseline Wind {_v(baseline_gw, 'wind'):.1f}, Solar {_v(baseline_gw, 'solar'):.1f}, "
+        f"Nuclear+Hydro {b_nh:.1f}, Gas {_v(baseline_gw, 'gas'):.1f}, Coal {_v(baseline_gw, 'coal'):.1f}; "
+        f"What-If Wind {_v(simulated_gw, 'wind'):.1f}, Solar {_v(simulated_gw, 'solar'):.1f}, "
+        f"Nuclear+Hydro {s_nh:.1f}, Gas {_v(simulated_gw, 'gas'):.1f}, Coal {_v(simulated_gw, 'coal'):.1f}"
     )
 
 

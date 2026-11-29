@@ -2,11 +2,11 @@
 Butterfly Semantic SVG Compiler & Offline Vector Fallbacks.
 
 Parses F13 Espresso SVGs while preserving XML comments (e.g. <!--blade-->,
-<!--rotor-->, <!--panel-->, <!--steam-->, <!--tower-->, <!--water-->, <!--window-->),
+<!--hub-->, <!--rotor-->, <!--panel-->, <!--steam-->, <!--tower-->, <!--water-->),
 sanitizes unsafe tags/attributes/URLs/CSS against XSS, namespaces IDs so multiple
-SVGs coexist cleanly inline, and stamps semantic data-role / CSS classes
-(`bf-role-rotor`, `bf-role-steam`, `bf-role-energy`, `bf-role-water`,
-`bf-role-structure`, `bf-role-base`) for live grid-state animations!
+SVGs coexist cleanly inline, avoids duplicate nested role tagging, and groups
+disconnected wind rotor blades + hub into ONE rigid `.bf-rotor-assembly` pivoted
+precisely at the hub center `(cx, cy)` so blades never detach while rotating!
 
 Pure Python stdlib only.
 """
@@ -165,6 +165,7 @@ _STYLE_DANGEROUS_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_ID_REF_RE = re.compile(r"url\(\s*#([A-Za-z0-9_.:-]+)\s*\)")
+_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def _local_tag(tag: Any) -> str:
@@ -194,6 +195,14 @@ def _add_classes(elem: ET.Element, new_classes: list[str]) -> None:
         elem.attrib["class"] = " ".join(existing)
 
 
+def _remove_classes(elem: ET.Element, drop_classes: set[str]) -> None:
+    existing = [c for c in elem.attrib.get("class", "").split() if c not in drop_classes]
+    if existing:
+        elem.attrib["class"] = " ".join(existing)
+    elif "class" in elem.attrib:
+        del elem.attrib["class"]
+
+
 def _extract_svg_fragment(raw_text: str) -> str:
     text = raw_text.strip()
     if "<svg" in text and "</svg>" in text:
@@ -216,6 +225,113 @@ def _sanitize_style_text(css_text: str) -> str:
     return cleaned
 
 
+def _bbox_center_of_element(elem: ET.Element) -> tuple[float, float] | None:
+    """Compute approximate (cx, cy) from geometric coordinates inside elem."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for node in elem.iter():
+        tag = _local_tag(node.tag)
+        if tag == "circle":
+            try:
+                cx = float(node.attrib.get("cx", "0"))
+                cy = float(node.attrib.get("cy", "0"))
+                r = float(node.attrib.get("r", "0"))
+                xs.extend([cx - r, cx + r])
+                ys.extend([cy - r, cy + r])
+            except ValueError:
+                pass
+        elif tag == "path":
+            nums = [float(n) for n in _NUM_RE.findall(node.attrib.get("d", ""))]
+            for i in range(0, len(nums) - 1, 2):
+                xs.append(nums[i])
+                ys.append(nums[i + 1])
+        elif tag in ("polygon", "polyline"):
+            nums = [float(n) for n in _NUM_RE.findall(node.attrib.get("points", ""))]
+            for i in range(0, len(nums) - 1, 2):
+                xs.append(nums[i])
+                ys.append(nums[i + 1])
+    if not xs or not ys:
+        return None
+    return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+
+
+def _assemble_rigid_rotor(root: ET.Element) -> tuple[float, float] | None:
+    """
+    Wrap all top-level wind rotor components (blades + hub) into a single rigid
+    <g class="bf-rotor-assembly"> pivoted around the exact hub center (cx, cy),
+    and strip per-blade `bf-role-rotor` animation classes so blades never detach!
+    """
+    rotor_top_children: list[ET.Element] = []
+    hub_candidates: list[ET.Element] = []
+
+    for child in list(root):
+        has_rotor = False
+        for desc in child.iter():
+            if desc.attrib.get("data-role") == "rotor":
+                has_rotor = True
+                part = (desc.attrib.get("data-part") or "").lower()
+                if "hub" in part or "spinner" in part:
+                    hub_candidates.append(desc)
+        if has_rotor:
+            rotor_top_children.append(child)
+
+    if not rotor_top_children:
+        return None
+
+    # Determine exact hub pivot (prefer explicit <!--hub--> part; else circle inside rotor; else rotor centroid)
+    pivot: tuple[float, float] | None = None
+    for hc in hub_candidates:
+        pivot = _bbox_center_of_element(hc)
+        if pivot:
+            break
+    if not pivot:
+        for ch in rotor_top_children:
+            for desc in ch.iter():
+                if _local_tag(desc.tag) == "circle":
+                    pivot = _bbox_center_of_element(desc)
+                    if pivot:
+                        break
+            if pivot:
+                break
+    if not pivot:
+        pts: list[tuple[float, float]] = []
+        for ch in rotor_top_children:
+            c = _bbox_center_of_element(ch)
+            if c:
+                pts.append(c)
+        if pts:
+            pivot = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+    if not pivot:
+        return None
+
+    cx, cy = round(pivot[0], 1), round(pivot[1], 1)
+
+    # Strip individual `bf-role-rotor` classes from inner elements to prevent double/detached spinning
+    for ch in rotor_top_children:
+        for desc in ch.iter():
+            _remove_classes(desc, {"bf-role-rotor"})
+
+    # Insert one rigid `<g class="bf-rotor-assembly">` at the position of the first rotor component
+    first_idx = list(root).index(rotor_top_children[0])
+    assembly = ET.Element(
+        f"{{{SVG_NS}}}g",
+        {
+            "class": "bf-part bf-rotor-assembly",
+            "data-role": "rotor",
+            "data-part": "rotor assembly",
+            "data-pivot-x": f"{cx}",
+            "data-pivot-y": f"{cy}",
+            "style": f"transform-box: view-box; transform-origin: {cx}px {cy}px;",
+        },
+    )
+    for ch in rotor_top_children:
+        root.remove(ch)
+        assembly.append(ch)
+    root.insert(first_idx, assembly)
+    return (cx, cy)
+
+
 def compile_svg(
     raw_svg: str,
     id_prefix: str = "bf",
@@ -229,6 +345,7 @@ def compile_svg(
       - svg: sanitized, ID-namespaced SVG markup
       - viewBox, width, height
       - part_counts, role_counts, component_count, path_count, text_labels
+      - rotor_pivot: [cx, cy] if a rigid rotor assembly was built, else None
       - sanitized_removed: count of stripped XSS vectors / unsafe attributes
     """
     fragment = _extract_svg_fragment(raw_svg)
@@ -282,9 +399,10 @@ def compile_svg(
             if txt:
                 text_labels.append(txt)
 
-        # Inspect children: comments can appear inside a <g> or right before a sibling element!
+        # Inspect children: stamp each comment ONCE on the immediately following element
         pending_comment: str | None = None
         own_comment: str | None = None
+        stamped_any_child = False
 
         for child in list(elem):
             if child.tag is ET.Comment:
@@ -316,7 +434,6 @@ def compile_svg(
                 pending_comment = None
                 continue
 
-            # If a comment immediately preceded this child element, stamp it on the child
             if pending_comment and child_local in ("g", "path", "polygon", "rect", "circle", "ellipse", "polyline"):
                 part_name, role = classify_semantic_part(pending_comment)
                 if part_name:
@@ -325,12 +442,13 @@ def compile_svg(
                     _add_classes(child, ["bf-part", f"bf-role-{role}"])
                     part_counts[part_name] = part_counts.get(part_name, 0) + 1
                     role_counts[role] = role_counts.get(role, 0) + 1
+                    stamped_any_child = True
                 pending_comment = None
 
             walk(child)
 
-        # If elem itself is a <g> that contained a comment but no child received it
-        if own_comment and _local_tag(elem.tag) == "g" and "data-role" not in elem.attrib:
+        # Only tag the enclosing <g> if NO child already received the comment
+        if own_comment and not stamped_any_child and _local_tag(elem.tag) == "g" and "data-role" not in elem.attrib:
             part_name, role = classify_semantic_part(own_comment)
             if part_name:
                 elem.attrib["data-part"] = part_name
@@ -341,7 +459,10 @@ def compile_svg(
 
     walk(root)
 
-    # Step 2: Namespace IDs and rewrite internal url(#...) and #id references
+    # Assemble wind rotor components into one rigid hub-pivoted group (zero detachment!)
+    rotor_pivot = _assemble_rigid_rotor(root)
+
+    # Namespace IDs and rewrite internal url(#...) and #id references
     id_map: dict[str, str] = {}
     for elem in root.iter():
         if "id" in elem.attrib:
@@ -395,6 +516,7 @@ def compile_svg(
         "component_count": component_count,
         "path_count": path_count,
         "text_labels": text_labels,
+        "rotor_pivot": list(rotor_pivot) if rotor_pivot else None,
         "sanitized_removed": sanitized_removed,
     }
 
@@ -473,8 +595,9 @@ def build_fallback_plant_svg(plant_id: str) -> str:
     <path d="M120,79 L115,20 L125,20 Z" fill="#f8fafc" stroke="#38bdf8" stroke-width="1.5"/>
     <path d="M120,79 L172,107 L167,116 Z" fill="#f8fafc" stroke="#38bdf8" stroke-width="1.5"/>
     <path d="M120,79 L68,107 L73,116 Z" fill="#f8fafc" stroke="#38bdf8" stroke-width="1.5"/>
-    <circle cx="120" cy="79" r="7" fill="#38bdf8"/>
   </g>
+  <!--hub-->
+  <circle cx="120" cy="79" r="7" fill="#38bdf8"/>
 </svg>"""
 
     if plant_id == "solar":
@@ -546,7 +669,6 @@ def build_fallback_plant_svg(plant_id: str) -> str:
   </g>
 </svg>"""
 
-    # hydro
     return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
   <!--cliff rock base-->
   <polygon points="22,196 22,92 84,74 84,196" fill="#334155"/>
@@ -571,23 +693,33 @@ def build_fallback_plant_svg(plant_id: str) -> str:
 def build_fallback_mix_chart_svg(
     baseline_gw: dict[str, float],
     simulated_gw: dict[str, float],
-    scenario_name: str = "European Grid Mix",
+    scenario_name: str = "German Electricity Supply Mix",
 ) -> str:
-    """Clean fallback stacked bar SVG when live Espresso chart endpoint is offline."""
+    """Clean fallback stacked bar SVG with 5 crisp series (Wind, Solar, Nuclear+Hydro, Gas, Coal)."""
+    def _agg(d: dict[str, float]) -> dict[str, float]:
+        return {
+            "wind": float(d.get("wind", 0.0)),
+            "solar": float(d.get("solar", 0.0)),
+            "nuc_hydro": float(d.get("nuclear", 0.0)) + float(d.get("hydro", 0.0)),
+            "gas": float(d.get("gas", 0.0)),
+            "coal": float(d.get("coal", 0.0)),
+        }
+
+    b_agg = _agg(baseline_gw)
+    s_agg = _agg(simulated_gw)
     order = [
         ("wind", "Wind", "#38bdf8"),
         ("solar", "Solar", "#f59e0b"),
-        ("nuclear", "Nuclear", "#a78bfa"),
-        ("hydro", "Hydro", "#2dd4bf"),
+        ("nuc_hydro", "Nuclear+Hydro", "#a78bfa"),
         ("gas", "Gas", "#fb923c"),
         ("coal", "Coal", "#ef4444"),
     ]
-    base_total = max(1.0, sum(float(baseline_gw.get(k, 0.0)) for k, _, _ in order))
-    sim_total = max(1.0, sum(float(simulated_gw.get(k, 0.0)) for k, _, _ in order))
+    base_total = max(1.0, sum(b_agg.values()))
+    sim_total = max(1.0, sum(s_agg.values()))
     max_total = max(base_total, sim_total, 70.0)
 
     chart_top = 56.0
-    chart_h = 190.0
+    chart_h = 200.0
 
     def _bar_rects(x: float, data: dict[str, float]) -> str:
         y_cursor = chart_top + chart_h
@@ -599,11 +731,11 @@ def build_fallback_mix_chart_svg(
             h = (val / max_total) * chart_h
             y_cursor -= h
             parts.append(
-                f'<rect x="{x:.1f}" y="{y_cursor:.1f}" width="110" height="{h:.1f}" fill="{color}" rx="2"/>'
+                f'<rect x="{x:.1f}" y="{y_cursor:.1f}" width="120" height="{h:.1f}" fill="{color}" rx="2"/>'
             )
             if h >= 16:
                 parts.append(
-                    f'<text x="{x + 55:.1f}" y="{y_cursor + h / 2 + 4:.1f}" fill="#0b1220" '
+                    f'<text x="{x + 60:.1f}" y="{y_cursor + h / 2 + 4:.1f}" fill="#0b1220" '
                     f'font-family="Inter, system-ui, sans-serif" font-size="11" font-weight="700" '
                     f'text-anchor="middle">{label} {val:.1f}</text>'
                 )
@@ -611,25 +743,25 @@ def build_fallback_mix_chart_svg(
 
     legend_items: list[str] = []
     for idx, (_, label, color) in enumerate(order):
-        lx = 390
-        ly = 74 + idx * 28
+        lx = 420
+        ly = 78 + idx * 30
         legend_items.append(
             f'<rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>'
-            f'<text x="{lx + 18}" y="{ly}" fill="#cbd5e1" font-family="Inter, system-ui, sans-serif" font-size="12">{label}</text>'
+            f'<text x="{lx + 18}" y="{ly}" fill="#1e293b" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="600">{label}</text>'
         )
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 296">
-  <rect x="0" y="0" width="540" height="296" rx="12" fill="#0d1522"/>
-  <text x="24" y="32" fill="#f8fafc" font-family="Inter, system-ui, sans-serif" font-size="15" font-weight="700">{scenario_name} — Electricity Supply (GW)</text>
-  <line x1="48" y1="246" x2="364" y2="246" stroke="#334155" stroke-width="1.5"/>
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 310">
+  <rect x="0" y="0" width="600" height="310" rx="10" fill="#ffffff"/>
+  <text x="24" y="32" fill="#0f172a" font-family="Inter, system-ui, sans-serif" font-size="15" font-weight="700">German Electricity Supply Mix (GW): Baseline vs What-If</text>
+  <line x1="48" y1="256" x2="394" y2="256" stroke="#94a3b8" stroke-width="1.5"/>
   <g>
-    {_bar_rects(76.0, baseline_gw)}
+    {_bar_rects(76.0, b_agg)}
   </g>
   <g>
-    {_bar_rects(224.0, simulated_gw)}
+    {_bar_rects(234.0, s_agg)}
   </g>
-  <text x="131" y="268" fill="#94a3b8" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle">Baseline ({base_total:.1f} GW)</text>
-  <text x="279" y="268" fill="#38bdf8" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="middle">Simulated ({sim_total:.1f} GW)</text>
+  <text x="136" y="280" fill="#475569" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle">Baseline ({base_total:.1f} GW)</text>
+  <text x="294" y="280" fill="#0284c7" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="middle">What-If ({sim_total:.1f} GW)</text>
   <g>
     {"".join(legend_items)}
   </g>

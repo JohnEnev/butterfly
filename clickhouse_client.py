@@ -245,7 +245,8 @@ class LocalCache:
 def build_scenario_weather_sql(scenario_id: str) -> str:
     """
     Build primary-index-optimized 24-hour SQL query against ClickHouse
-    `environmental.sensors` (sorting_key = (timestamp, sensor_id)).
+    `environmental.sensors` (sorting_key = (timestamp, sensor_id)) using
+    strictly non-overlapping European regional bounding boxes.
     """
     sc = get_scenario(scenario_id)
     ts_start = sc["timestamp_start"]
@@ -253,17 +254,17 @@ def build_scenario_weather_sql(scenario_id: str) -> str:
     return (
         "SELECT\n"
         "    multiIf(\n"
-        "        lat BETWEEN 47.2 AND 55.1 AND lon BETWEEN 5.8 AND 15.1, 'Germany',\n"
-        "        lat BETWEEN 42.3 AND 51.1 AND lon BETWEEN -4.8 AND 8.2, 'France',\n"
-        "        lat BETWEEN 49.0 AND 54.9 AND lon BETWEEN 14.1 AND 24.1, 'Poland',\n"
-        "        lat BETWEEN 45.8 AND 47.8 AND lon BETWEEN 5.9 AND 17.1, 'Alps_Nordic',\n"
+        "        lat BETWEEN 47.4 AND 55.0 AND lon BETWEEN 6.0 AND 15.0, 'Germany',\n"
+        "        lat BETWEEN 42.3 AND 51.0 AND lon BETWEEN -4.8 AND 6.0, 'France',\n"
+        "        lat BETWEEN 49.0 AND 54.9 AND lon BETWEEN 15.0 AND 24.1, 'Poland',\n"
+        "        lat BETWEEN 45.8 AND 47.4 AND lon BETWEEN 6.0 AND 16.5, 'Alpine_Hydro',\n"
         "        'Other'\n"
         "    ) AS region,\n"
         "    count() AS readings,\n"
         "    uniq(sensor_id) AS sensors,\n"
         "    round(avgIf(temperature, temperature > -40 AND temperature < 55), 2) AS avg_temp_c,\n"
         "    round(avgIf(humidity, humidity >= 0 AND humidity <= 100), 1) AS avg_humidity_pct,\n"
-        "    round(avgIf(pressure / 100.0, pressure > 85000 AND pressure < 108000), 1) AS avg_pressure_hpa,\n"
+        "    round(avgIf(pressure / 100.0, pressure > 94000 AND pressure < 106000), 1) AS avg_pressure_hpa,\n"
         "    round(avgIf(P2, P2 >= 0 AND P2 < 500), 1) AS avg_pm25\n"
         f"FROM {DATASET_TABLE}\n"
         f"WHERE timestamp >= '{ts_start}'\n"
@@ -322,7 +323,8 @@ class ClickHouseClient:
             k: dict(v) for k, v in sc["fallback_weather"].items()
         }
         for row in rows:
-            rname = str(row.get("region", ""))
+            raw_rname = str(row.get("region", ""))
+            rname = "Alpine_Hydro" if raw_rname == "Alps_Nordic" else raw_rname
             if rname not in out:
                 continue
             fallback_r = sc["fallback_weather"][rname]
@@ -350,19 +352,28 @@ class ClickHouseClient:
     def get_scenario_weather(self, scenario_id: str, force_refresh: bool = False) -> dict[str, Any]:
         sc = get_scenario(scenario_id)
         sql = build_scenario_weather_sql(sc["id"])
-        cache_key = "ch_v1:" + hashlib.sha256(f"{sc['id']}|{sc['timestamp_start']}".encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(f"{sc['id']}|{sc['timestamp_start']}".encode("utf-8")).hexdigest()[:16]
+        cache_key = f"ch_v2:{digest}"
+        legacy_key = f"ch_v1:{digest}"
 
         if not force_refresh:
             t0 = time.monotonic()
             cached = self.cache.get_clickhouse(cache_key)
+            if not cached and not self.allow_network:
+                cached = self.cache.get_clickhouse(legacy_key)
             if cached:
                 cache_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                regions = dict(cached["regions"])
+                if "Alps_Nordic" in regions and "Alpine_Hydro" not in regions:
+                    moved = dict(regions.pop("Alps_Nordic"))
+                    moved["region"] = "Alpine_Hydro"
+                    regions["Alpine_Hydro"] = moved
                 return {
                     "scenario_id": sc["id"],
                     "table": DATASET_TABLE,
                     "table_total_rows": DATASET_TOTAL_ROWS,
-                    "regions": cached["regions"],
-                    "sql": cached["sql"],
+                    "regions": regions,
+                    "sql": sql,
                     "server_ms": cached["server_ms"],
                     "roundtrip_ms": cached["roundtrip_ms"],
                     "cache_ms": cache_ms,

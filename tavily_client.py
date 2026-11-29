@@ -26,6 +26,21 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _WS_RE = re.compile(r"\s+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_META_FILLER_RE = re.compile(
+    r"\b(?:sources?\s+do\s+not|does\s+not\s+provide|provided\s+sources?|not\s+mentioned\s+in|"
+    r"no\s+information\s+(?:about|on)|cannot\s+be\s+determined|search\s+results?\s+do\s+not|"
+    r"i\s+(?:could\s+not|cannot)\s+find)\b",
+    re.IGNORECASE,
+)
+_BLOCKED_DOMAINS = (
+    "facebook.com",
+    "m.facebook.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "tiktok.com",
+    "pinterest.com",
+)
 
 SCENARIO_FALLBACK_BULLETS: dict[str, list[str]] = {
     "dunkelflaute": [
@@ -84,12 +99,29 @@ def scrub_html(raw: str) -> str:
     return text
 
 
-def _trim_bullet(text: str, max_len: int = 185) -> str:
+def _is_blocked_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(dom in low for dom in _BLOCKED_DOMAINS)
+
+
+def _trim_bullet(text: str, max_len: int = 240) -> str:
+    """Keep complete sentences cleanly; only trim if genuinely excessive."""
     cleaned = scrub_html(text).lstrip("-•*0123456789.) ").strip()
+    if not cleaned:
+        return ""
     if len(cleaned) <= max_len:
+        if cleaned[-1] not in ".!?":
+            cleaned += "."
         return cleaned
-    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:")
-    return cut + "…"
+    # Try cutting cleanly at the last sentence boundary within max_len
+    window = cleaned[:max_len]
+    for sep in (". ", "! ", "? "):
+        idx = window.rfind(sep)
+        if idx >= 60:
+            return window[: idx + 1].strip()
+    # Otherwise cut cleanly on a clause boundary rather than mid-word
+    cut = window.rsplit(" ", 1)[0].rstrip(",;:-")
+    return cut + "."
 
 
 def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str) -> list[str]:
@@ -98,16 +130,18 @@ def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str
     if clean_ans:
         for sent in _SENT_SPLIT_RE.split(clean_ans):
             s = sent.strip()
-            if len(s) >= 28:
+            if len(s) >= 28 and not _META_FILLER_RE.search(s):
                 candidates.append(s)
 
     for item in results:
+        if _is_blocked_url(str(item.get("url", ""))):
+            continue
         snip = scrub_html(item.get("snippet", ""))
         if not snip:
             continue
         for sent in _SENT_SPLIT_RE.split(snip):
             s = sent.strip()
-            if len(s) >= 34:
+            if len(s) >= 34 and not _META_FILLER_RE.search(s):
                 candidates.append(s)
                 break
 
@@ -116,15 +150,22 @@ def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str
     for c in candidates:
         b = _trim_bullet(c)
         key = b[:40].lower()
-        if len(b) < 26 or key in seen:
+        if len(b) < 28 or key in seen or _META_FILLER_RE.search(b):
             continue
         seen.add(key)
         bullets.append(b)
         if len(bullets) >= 3:
             break
 
-    if not bullets:
-        return list(SCENARIO_FALLBACK_BULLETS.get(scenario_id, SCENARIO_FALLBACK_BULLETS["balanced_spring"]))
+    if len(bullets) < 2:
+        fallbacks = list(SCENARIO_FALLBACK_BULLETS.get(scenario_id, SCENARIO_FALLBACK_BULLETS["balanced_spring"]))
+        for fb in fallbacks:
+            key = fb[:40].lower()
+            if key not in seen:
+                bullets.append(fb)
+                seen.add(key)
+            if len(bullets) >= 3:
+                break
     return bullets[:3]
 
 
@@ -135,6 +176,21 @@ class TavilyClient:
         self.cache = cache or LocalCache()
         self.allow_network = allow_network
 
+    def _clean_cached_payload(self, cached: dict[str, Any], scenario_id: str) -> dict[str, Any]:
+        cleaned_sources = [
+            s for s in (cached.get("sources") or []) if not _is_blocked_url(str(s.get("url", "")))
+        ]
+        raw_bullets = [
+            b for b in (cached.get("bullets") or []) if b and not _META_FILLER_RE.search(str(b))
+        ]
+        bullets = extract_bullets(" ".join(raw_bullets), [], scenario_id)
+        return {
+            **cached,
+            "bullets": bullets,
+            "sources": cleaned_sources or list(SCENARIO_FALLBACK_SOURCES.get(scenario_id, [])),
+            "source": "cache",
+        }
+
     def get_grid_context(
         self,
         scenario_id: str,
@@ -144,12 +200,14 @@ class TavilyClient:
         sc = get_scenario(scenario_id)
         base_query = sc["tavily_query"]
         query = f"{base_query} {shock_note}".strip() if shock_note else base_query
-        cache_key = "tavily_v1:" + hashlib.sha256(f"{sc['id']}|{shock_note.strip().lower()}".encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(f"{sc['id']}|{shock_note.strip().lower()}".encode("utf-8")).hexdigest()[:16]
+        cache_key = f"tavily_v2:{digest}"
+        legacy_key = f"tavily_v1:{digest}"
 
         if not force_refresh:
-            cached = self.cache.get_tavily(cache_key)
+            cached = self.cache.get_tavily(cache_key) or self.cache.get_tavily(legacy_key)
             if cached:
-                return {**cached, "source": "cache"}
+                return self._clean_cached_payload(cached, sc["id"])
 
         if self.allow_network and self.api_key:
             payload = {
@@ -157,7 +215,7 @@ class TavilyClient:
                 "query": query,
                 "search_depth": "basic",
                 "include_answer": True,
-                "max_results": 4,
+                "max_results": 5,
             }
             req = urllib.request.Request(
                 TAVILY_ENDPOINT,
@@ -174,10 +232,11 @@ class TavilyClient:
                     {
                         "title": scrub_html(item.get("title", "")) or str(item.get("url", "")),
                         "url": str(item.get("url", "")),
-                        "snippet": scrub_html(item.get("content", ""))[:220],
+                        "snippet": scrub_html(item.get("content", ""))[:320],
                     }
-                    for item in (body.get("results") or [])[:4]
-                ]
+                    for item in (body.get("results") or [])
+                    if not _is_blocked_url(str(item.get("url", "")))
+                ][:4]
                 bullets = extract_bullets(body.get("answer") or "", results, sc["id"])
                 out = {
                     "scenario_id": sc["id"],

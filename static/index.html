@@ -116,11 +116,12 @@
       <article class="kpi-card kpi-freq-card" id="kpi-freq-card">
         <div class="kpi-top">
           <span class="kpi-label">Continental Grid Frequency</span>
-          <span class="stress-badge stress-balanced" id="kpi-stress-badge">Nominal</span>
+          <span class="stress-badge stress-balanced" id="kpi-stress-badge">Stable</span>
         </div>
         <div class="kpi-value-row">
           <span class="kpi-value" id="kpi-freq-val">50.00</span>
           <span class="kpi-unit">Hz</span>
+          <span class="freq-nadir-note" id="kpi-freq-nadir"></span>
         </div>
         <div class="freq-gauge" aria-hidden="true">
           <div class="freq-zone-crit"></div>
@@ -205,18 +206,18 @@
           <!-- 5 clickable Espresso plant cards populated by JS -->
         </div>
 
-        <!-- Auto-Dispatched Coal / Lignite Backup Reserve Bar -->
+        <!-- Auto-Dispatched Coal / Lignite Baseload + Backup Reserve Bar -->
         <div class="coal-reserve-box" id="coal-reserve-box">
           <div class="coal-head">
             <div class="coal-title-group">
               <span class="coal-dot" id="coal-dot"></span>
-              <strong>Coal / Lignite Strategic Backup</strong>
-              <span class="coal-tag">Auto-Dispatched · €145/MWh · 980 gCO₂/kWh</span>
+              <strong>Lignite &amp; Coal Fleet (DE)</strong>
+              <span class="coal-tag">10 GW Baseload + 18 GW Backup · 960 gCO₂/kWh</span>
             </div>
-            <span class="coal-gw" id="coal-gw-val">0.0 / 19.5 GW</span>
+            <span class="coal-gw" id="coal-gw-val">10.0 / 28.0 GW</span>
           </div>
           <div class="coal-meter-track">
-            <div class="coal-meter-fill" id="coal-meter-fill" style="width: 0%"></div>
+            <div class="coal-meter-fill" id="coal-meter-fill" style="width: 36%"></div>
           </div>
         </div>
       </section>
@@ -228,8 +229,8 @@
       <section class="panel chart-panel">
         <div class="panel-header">
           <div>
-            <h2>Baseline vs Simulated Energy Mix (GW)</h2>
-            <p class="panel-sub">Instant telemetry + on-demand F13 Espresso stacked-bar SVG generation</p>
+            <h2>German Electricity Supply Mix (GW): Baseline vs What-If</h2>
+            <p class="panel-sub">Instant conservation breakdown + on-demand F13 Espresso 5-series vector chart</p>
           </div>
           <button type="button" class="btn-primary" id="generate-espresso-chart-btn">
             Generate Live Espresso Mix Chart

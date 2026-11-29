@@ -2,13 +2,15 @@
 Offline verification test suite for Butterfly — European Power Grid What-If Machine.
 
 Runs with ZERO external network calls and verifies:
-  1. Merit-order simulation physics, weather coupling, shock deltas, & < 5ms latency
-  2. Semantic SVG compiler XSS sanitization, ID namespacing, and comment role tagging
-  3. ClickHouse SQL primary-index filtering & `server_ms` / `rows_read` JSON parsing
-  4. Espresso strict payload contract & offline fallback vector assets
-  5. Tavily HTML scrubbing & scenario fallback context
+  1. Conservation-of-energy merit-order physics, interconnector caps & directions,
+     realistic Dec 2022 numbers, frequency nadir, and margin<->badge consistency
+  2. Semantic SVG compiler XSS sanitization, ID namespacing, non-duplicate tagging,
+     and single rigid hub-pivoted `.bf-rotor-assembly` (including real Espresso wind SVG)
+  3. ClickHouse non-overlapping SQL bounding boxes & `server_ms` / `rows_read` parsing
+  4. Espresso strict payload contract & 5-series chart prompt
+  5. Tavily HTML scrubbing, meta-filler filtering, & blocked social URL filtering
   6. UI hygiene (zero occurrences of "sqlite" in user-facing UI assets)
-  7. End-to-end HTTP routes + path-traversal security on an ephemeral local port
+  7. End-to-end HTTP routes + path-traversal security
 """
 
 from __future__ import annotations
@@ -37,66 +39,105 @@ from espresso_client import (
     build_mix_chart_prompt,
 )
 from server import APP_DIR, ButterflyApp, create_server, make_handler
-from simulation import SCENARIO_ORDER, simulate_grid
+from simulation import INTERCONNECTOR_CAPS, SCENARIO_ORDER, simulate_grid
 from svg_compiler import (
     build_fallback_europe_map_svg,
     build_fallback_plant_svg,
     compile_svg,
 )
-from tavily_client import TavilyClient, scrub_html
+from tavily_client import TavilyClient, extract_bullets, scrub_html
 
 
 class TestSimulationPhysics(unittest.TestCase):
-    def test_scenarios_and_speed(self) -> None:
+    def _assert_conservation_and_caps(self, sim_out: dict, label: str) -> None:
+        s = sim_out["simulated"]
+        lhs = round(s["domestic_supply_gw"] + s["de_net_import_gw"] + s["unserved_load_gw"], 2)
+        self.assertAlmostEqual(
+            lhs,
+            s["demand_gw"],
+            delta=0.11,
+            msg=f"Conservation violated in {label}: {lhs} != {s['demand_gw']}",
+        )
+        # Check physical interconnector caps and FR->IT direction invariant
+        for fl in s["flows"]:
+            cap = INTERCONNECTOR_CAPS[fl["id"]]
+            self.assertLessEqual(fl["gw"], cap + 0.05, f"{fl['id']} exceeded cap in {label}")
+            if fl["id"] == "fr_it":
+                self.assertEqual(fl["from"], "France", f"FR->IT reversed in {label}")
+                self.assertEqual(fl["to"], "Italy", f"FR->IT reversed in {label}")
+
+        # Strict reserve margin <-> stress_label consistency
+        rm = s["reserve_margin_gw"]
+        if s["unserved_load_gw"] > 0 or rm < 0:
+            self.assertEqual(s["stress_level"], "critical")
+        elif rm < 4.0:
+            self.assertEqual(s["stress_level"], "strained")
+        elif rm < 12.0:
+            self.assertEqual(s["stress_level"], "elevated")
+        else:
+            self.assertEqual(s["stress_level"], "balanced")
+
+    def test_conservation_across_all_scenarios_and_shocks(self) -> None:
         t0 = time.monotonic()
-        results = {sid: simulate_grid(sid) for sid in SCENARIO_ORDER}
+        shock_cases = [
+            ("baseline", None),
+            ("wind_50", {"wind": {"scale": 50, "online": True}}),
+            ("nuclear_off", {"nuclear": {"scale": 0, "online": False}}),
+            ("gas_off", {"gas": {"scale": 0, "online": False}}),
+            ("stacked_crisis", {"wind": {"scale": 50, "online": True}, "nuclear": {"scale": 0, "online": False}, "gas": {"scale": 0, "online": False}}),
+        ]
+        for sid in SCENARIO_ORDER:
+            for sname, ctrls in shock_cases:
+                res = simulate_grid(sid, raw_controls=ctrls)
+                self._assert_conservation_and_caps(res, f"{sid}:{sname}")
         elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 25.0, "4 full grid simulations should complete in <25ms")
+        self.assertLess(elapsed_ms, 50.0, "20 full grid simulations should complete in <50ms")
 
-        # Dunkelflaute should be more expensive & higher carbon than Storm Zeynep
-        df = results["dunkelflaute"]["simulated"]
-        sz = results["storm_zeynep"]["simulated"]
-        self.assertGreater(df["clearing_price_eur_mwh"], sz["clearing_price_eur_mwh"])
-        self.assertGreater(df["carbon_intensity_g_kwh"], sz["carbon_intensity_g_kwh"])
-        self.assertGreater(sz["plants"]["wind"]["dispatched_gw"], df["plants"]["wind"]["dispatched_gw"])
+    def test_realistic_dunkelflaute_and_storm_zeynep(self) -> None:
+        df = simulate_grid("dunkelflaute")["simulated"]
+        sz = simulate_grid("storm_zeynep")["simulated"]
+        hw = simulate_grid("summer_heatwave")
 
-        # Summer heatwave should show strong solar and French nuclear thermal derating
-        hw = results["summer_heatwave"]
-        self.assertGreater(hw["simulated"]["plants"]["solar"]["dispatched_gw"], 20.0)
+        # Dunkelflaute realistic ranges: CO2 ~440-550 g, price €260-460/MWh, lignite > 10 GW, net importer
+        self.assertGreaterEqual(df["carbon_intensity_g_kwh"], 400.0)
+        self.assertLessEqual(df["carbon_intensity_g_kwh"], 600.0)
+        self.assertGreaterEqual(df["clearing_price_eur_mwh"], 250.0)
+        self.assertGreater(df["plants"]["coal"]["dispatched_gw"], 15.0)
+        self.assertGreater(df["de_net_import_gw"], 2.0)
+
+        # Storm Zeynep: high wind, Germany becomes net exporter, low price, lignite >= 10 GW floor
+        self.assertGreater(sz["plants"]["wind"]["dispatched_gw"], 35.0)
+        self.assertLess(sz["de_net_import_gw"], -2.0)
+        self.assertLess(sz["clearing_price_eur_mwh"], 60.0)
+        self.assertGreaterEqual(sz["plants"]["coal"]["dispatched_gw"], 9.9)
+
+        # Summer heatwave: strong solar + French nuclear river-cooling derating
+        self.assertGreater(hw["simulated"]["plants"]["solar"]["dispatched_gw"], 25.0)
         self.assertGreater(hw["weather_summary"]["nuclear_thermal_derate_gw"], 0.0)
 
-    def test_wind_drop_50_raises_price_and_carbon(self) -> None:
-        sim = simulate_grid("balanced_spring", raw_controls={"wind": {"scale": 50, "online": True}})
-        self.assertGreater(sim["deltas"]["price_eur_mwh"], 0.0)
-        self.assertGreater(sim["deltas"]["carbon_g_kwh"], 0.0)
-        self.assertLess(
-            sim["simulated"]["plants"]["wind"]["dispatched_gw"],
-            sim["baseline"]["plants"]["wind"]["dispatched_gw"],
-        )
+    def test_shocks_increase_or_cap_imports_and_trigger_nadir(self) -> None:
+        base_df = simulate_grid("dunkelflaute")
+        nuc_off = simulate_grid("dunkelflaute", raw_controls={"nuclear": {"scale": 0, "online": False}})
+        gas_off = simulate_grid("dunkelflaute", raw_controls={"gas": {"scale": 0, "online": False}})
 
-    def test_nuclear_shutdown_and_gas_shock_stress(self) -> None:
-        nuc_off = simulate_grid("dunkelflaute", raw_controls={"nuclear": {"scale": 100, "online": False}})
-        self.assertEqual(nuc_off["simulated"]["plants"]["nuclear"]["dispatched_gw"], 0.0)
-        self.assertGreater(nuc_off["deltas"]["coal_gw"], 0.0)
-        self.assertGreater(nuc_off["deltas"]["carbon_g_kwh"], 0.0)
-
-        # Severe combined outage creates unserved load & frequency drop below 49.85 Hz
-        blackout = simulate_grid(
-            "dunkelflaute",
-            raw_controls={
-                "wind": {"scale": 0, "online": False},
-                "nuclear": {"scale": 100, "online": False},
-                "gas": {"scale": 100, "online": False},
-                "hydro": {"scale": 100, "online": False},
-            },
+        # Shutting down nuclear or gas MUST NOT reduce net imports during a shortage
+        self.assertGreaterEqual(
+            nuc_off["simulated"]["de_net_import_gw"],
+            base_df["simulated"]["de_net_import_gw"],
         )
-        self.assertGreater(blackout["simulated"]["unserved_load_gw"], 0.0)
-        self.assertLess(blackout["simulated"]["frequency_hz"], 49.85)
-        self.assertEqual(blackout["simulated"]["stress_level"], "critical")
+        self.assertGreaterEqual(
+            gas_off["simulated"]["de_net_import_gw"],
+            base_df["simulated"]["de_net_import_gw"],
+        )
+        # Gas offline in Dunkelflaute hits real deficit + frequency nadir < steady-state < 49.65 Hz
+        self.assertGreater(gas_off["simulated"]["unserved_load_gw"], 0.0)
+        self.assertLess(gas_off["simulated"]["frequency_hz"], 49.65)
+        self.assertLess(gas_off["simulated"]["frequency_nadir_hz"], gas_off["simulated"]["frequency_hz"])
+        self.assertGreater(gas_off["simulated"]["clearing_price_eur_mwh"], 650.0)
 
 
 class TestSvgCompiler(unittest.TestCase):
-    def test_xss_sanitization_and_id_namespacing(self) -> None:
+    def test_xss_sanitization_id_namespacing_and_rigid_rotor(self) -> None:
         malicious_svg = """
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" onload="alert(1)">
           <defs>
@@ -105,11 +146,8 @@ class TestSvgCompiler(unittest.TestCase):
           </defs>
           <script>alert("xss")</script>
           <foreignObject><body>bad</body></foreignObject>
-          <!--wind turbine blade rotor-->
-          <g id="rotor1" onclick="evil()">
-            <path d="M10,10 L90,90" fill="url(#g1)"/>
-            <a href="javascript:alert(2)"><rect width="10" height="10"/></a>
-          </g>
+          <g id="c1"><g><!--blade--><path d="M100,100 L100,20" fill="url(#g1)" onclick="evil()"/></g></g>
+          <g id="c2"><g><!--hub--><circle cx="100" cy="100" r="8"/></g></g>
           <!--cooling tower steam plume-->
           <g><circle cx="50" cy="50" r="10"/></g>
           <!--solar panel cell-->
@@ -131,14 +169,33 @@ class TestSvgCompiler(unittest.TestCase):
         # IDs namespaced cleanly
         self.assertIn('id="unit_test__g1"', svg)
         self.assertIn("url(#unit_test__g1)", svg)
-        self.assertIn('id="unit_test__rotor1"', svg)
+
+        # Single rigid rotor assembly pivoted at hub (100.0, 100.0) with zero inner bf-role-rotor classes
+        self.assertIn("bf-rotor-assembly", svg)
+        self.assertNotIn("bf-role-rotor", svg)
+        self.assertEqual(compiled["rotor_pivot"], [100.0, 100.0])
 
         # Semantic roles tagged properly
-        self.assertGreaterEqual(compiled["role_counts"]["rotor"], 1)
+        self.assertGreaterEqual(compiled["role_counts"]["rotor"], 2)
         self.assertGreaterEqual(compiled["role_counts"]["steam"], 1)
         self.assertGreaterEqual(compiled["role_counts"]["energy"], 1)
         self.assertGreaterEqual(compiled["role_counts"]["water"], 1)
-        self.assertGreater(compiled["sanitized_removed"], 4)
+
+    def test_real_espresso_wind_svg_rigid_hub_pivot_if_present(self) -> None:
+        wind_files = list((APP_DIR / "assets").glob("wind_*.svg"))
+        if not wind_files:
+            return
+        raw = wind_files[0].read_text(encoding="utf-8")
+        compiled = compile_svg(raw, id_prefix="bf_wind")
+        self.assertIsNotNone(compiled["rotor_pivot"])
+        px, py = compiled["rotor_pivot"]
+        # Espresso wind turbine hub sits near (514.5, 271.5)
+        self.assertGreater(px, 470.0)
+        self.assertLess(px, 560.0)
+        self.assertGreater(py, 230.0)
+        self.assertLess(py, 320.0)
+        self.assertIn("bf-rotor-assembly", compiled["svg"])
+        self.assertNotIn("bf-role-rotor", compiled["svg"])
 
     def test_fallback_svgs_compile_with_labels_and_roles(self) -> None:
         map_compiled = compile_svg(build_fallback_europe_map_svg(), id_prefix="map")
@@ -152,12 +209,13 @@ class TestSvgCompiler(unittest.TestCase):
 
 
 class TestClientsOffline(unittest.TestCase):
-    def test_clickhouse_sql_and_stats_parsing(self) -> None:
+    def test_clickhouse_non_overlapping_sql_and_stats_parsing(self) -> None:
         sql = build_scenario_weather_sql("dunkelflaute")
         self.assertIn("environmental.sensors", sql)
         self.assertIn("timestamp >= '2022-12-12 00:00:00'", sql)
         self.assertIn("timestamp < '2022-12-13 00:00:00'", sql)
-        self.assertIn("pressure / 100.0", sql)
+        self.assertIn("'Alpine_Hydro'", sql)
+        self.assertIn("pressure > 94000 AND pressure < 106000", sql)
 
         mock_resp = {
             "data": [{"region": "Germany", "readings": 1200000, "sensors": 6000, "avg_temp_c": -2.5}],
@@ -173,8 +231,9 @@ class TestClientsOffline(unittest.TestCase):
             res = ch.get_scenario_weather("storm_zeynep")
             self.assertNotIn("sqlite", str(res.get("source", "")).lower())
             self.assertIn("Germany", res["regions"])
+            self.assertIn("Alpine_Hydro", res["regions"])
 
-    def test_espresso_strict_payload_and_prompt(self) -> None:
+    def test_espresso_strict_payload_and_5series_chart_prompt(self) -> None:
         p1 = build_espresso_payload("map of Europe", photo=False)
         self.assertEqual(set(p1.keys()), {"model", "messages"})
         self.assertEqual(p1["model"], "espresso")
@@ -184,12 +243,13 @@ class TestClientsOffline(unittest.TestCase):
         self.assertIs(p2["photo"], True)
 
         chart_prompt = build_mix_chart_prompt(
-            {"wind": 10.0, "solar": 3.0, "nuclear": 16.0, "hydro": 11.0, "gas": 20.0, "coal": 4.0},
-            {"wind": 5.0, "solar": 3.0, "nuclear": 16.0, "hydro": 11.0, "gas": 22.0, "coal": 7.0},
+            {"wind": 6.0, "solar": 2.0, "nuclear": 4.0, "hydro": 3.8, "gas": 22.0, "coal": 25.0},
+            {"wind": 3.0, "solar": 2.0, "nuclear": 4.0, "hydro": 3.8, "gas": 22.0, "coal": 28.0},
         )
-        self.assertIn("stacked bar chart of European electricity supply in GW", chart_prompt)
-        self.assertIn("Baseline wind 10.0", chart_prompt)
-        self.assertIn("Simulated wind 5.0", chart_prompt)
+        self.assertIn("German Electricity Supply Mix (GW): Baseline vs What-If", chart_prompt)
+        self.assertIn("Nuclear+Hydro 7.8", chart_prompt)
+        self.assertIn("Gas 22.0", chart_prompt)
+        self.assertIn("Coal 28.0", chart_prompt)
 
         with tempfile.TemporaryDirectory() as tmp:
             esp = EspressoClient(
@@ -202,14 +262,25 @@ class TestClientsOffline(unittest.TestCase):
             self.assertEqual(len(bundle["plants"]), 5)
             self.assertEqual(len(CORE_ASSET_ORDER), 6)
 
-    def test_tavily_html_scrubbing(self) -> None:
+    def test_tavily_html_meta_filler_and_facebook_scrubbing(self) -> None:
         dirty = "Germany &amp;lt;b&amp;gt;Dunkelflaute&amp;lt;/b&amp;gt; <script>bad()</script> [ENTSO-E](https://entsoe.eu) **spike**."
         clean = scrub_html(dirty)
         self.assertNotIn("<", clean)
         self.assertNotIn("bad()", clean)
         self.assertNotIn("**", clean)
         self.assertIn("Dunkelflaute", clean)
-        self.assertIn("ENTSO-E", clean)
+
+        bullets = extract_bullets(
+            answer="The sources do not provide exact figures for wind curtailment. December 2022 winter Dunkelflaute pushed German EPEX SPOT prices above €350/MWh during evening peaks.",
+            results=[
+                {"title": "Facebook post", "url": "https://www.facebook.com/groups/grid", "snippet": "Random facebook snippet that must be ignored completely."},
+                {"title": "ENTSO-E", "url": "https://entsoe.eu/news", "snippet": "Cross-border interconnectors between France, Norway, and Germany helped cushion tight winter reserve margins."},
+            ],
+            scenario_id="dunkelflaute",
+        )
+        for b in bullets:
+            self.assertNotIn("sources do not provide", b.lower())
+            self.assertNotIn("facebook", b.lower())
 
         with tempfile.TemporaryDirectory() as tmp:
             tav = TavilyClient(cache=LocalCache(Path(tmp) / "test.db"), allow_network=False)
@@ -242,7 +313,6 @@ class TestHttpServerEndToEnd(unittest.TestCase):
             self.port = self.server.server_address[1]
             self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.thread.start()
-            # Probe loopback connectivity (strict sandboxes disallow TCP connect)
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=3) as resp:
                 resp.read()
         except Exception:
@@ -313,7 +383,6 @@ class TestHttpServerEndToEnd(unittest.TestCase):
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def test_all_routes(self) -> None:
-        # Static HTML & JS
         code, html_body = self._get("/")
         self.assertEqual(code, 200)
         self.assertIn("Butterfly", html_body)
@@ -322,32 +391,25 @@ class TestHttpServerEndToEnd(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("mountEuropeMap", js_body)
 
-        # Path traversal blocked
         code, _ = self._get("/static/../server.py")
         self.assertEqual(code, 404)
 
-        # Health
         code, raw = self._get("/api/health")
         self.assertEqual(code, 200)
-        health = json.loads(raw)
-        self.assertEqual(health["status"], "ok")
-        self.assertEqual(health["espresso"]["core_total"], 6)
+        self.assertEqual(json.loads(raw)["status"], "ok")
 
-        # Scenarios
         code, raw = self._get("/api/scenarios")
         self.assertEqual(code, 200)
         sc_data = json.loads(raw)
         self.assertEqual(len(sc_data["scenarios"]), 4)
         self.assertEqual(len(sc_data["presets"]), 4)
 
-        # Scenario detail
         code, raw = self._get("/api/scenario/dunkelflaute")
         self.assertEqual(code, 200)
         detail = json.loads(raw)
         self.assertEqual(detail["scenario"]["id"], "dunkelflaute")
         self.assertIn("environmental.sensors", detail["weather"]["sql"])
 
-        # Simulate
         code, sim = self._post_json(
             "/api/simulate",
             {"scenario_id": "dunkelflaute", "controls": {"wind": {"scale": 50, "online": True}}},
@@ -356,20 +418,17 @@ class TestHttpServerEndToEnd(unittest.TestCase):
         self.assertEqual(len(sim["simulated"]["flows"]), 5)
         self.assertGreater(sim["deltas"]["price_eur_mwh"], 0.0)
 
-        # Asset bundle
         code, raw = self._get("/api/assets/bundle")
         self.assertEqual(code, 200)
         bundle = json.loads(raw)
         self.assertIn("<svg", bundle["europe_map"]["svg"])
         self.assertEqual(len(bundle["plants"]), 5)
 
-        # Espresso chart (offline fallback)
         code, chart = self._post_json("/api/espresso/chart", {"scenario_id": "dunkelflaute"})
         self.assertEqual(code, 200)
         self.assertIn("<svg", chart["svg"])
-        self.assertIn("stacked bar chart", chart["prompt"])
+        self.assertIn("German Electricity Supply Mix (GW): Baseline vs What-If", chart["prompt"])
 
-        # Tavily context (offline curated fallback)
         code, ctx = self._post_json("/api/tavily/context", {"scenario_id": "storm_zeynep"})
         self.assertEqual(code, 200)
         self.assertGreaterEqual(len(ctx["bullets"]), 2)

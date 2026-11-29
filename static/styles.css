@@ -359,6 +359,19 @@ body {
   color: var(--text-secondary);
 }
 
+.sql-stats strong {
+  color: #fde047;
+  font-weight: 800;
+}
+
+.freq-nadir-note {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #fca5a5;
+}
+
 .sql-drawer-actions {
   display: flex;
   gap: 8px;
@@ -587,6 +600,13 @@ body {
   color: #fef3c7;
 }
 
+.shock-btn.is-active {
+  border-color: var(--accent-crimson);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35);
+}
+
 .shock-btn.is-reset {
   border-color: rgba(56, 189, 248, 0.35);
   color: #bae6fd;
@@ -694,17 +714,21 @@ body {
   justify-content: center;
 }
 
+.map-viewport.is-espresso-light {
+  background: #e4ebf0;
+  border-color: rgba(148, 163, 184, 0.32);
+}
+
 .map-viewport svg.bf-europe-map-svg {
   width: 100%;
   height: 100%;
   display: block;
 }
 
-/* Animated Power Flow Arcs inside Espresso SVG */
+/* Animated Power Flow Arcs inside Espresso SVG (scaled via --dash-cycle) */
 .bf-flow-arc {
   fill: none;
   stroke-linecap: round;
-  stroke-dasharray: 12 9;
   animation: bfFlowDash var(--flow-speed, 1.4s) linear infinite;
   transition: stroke 0.25s ease, stroke-width 0.25s ease, opacity 0.25s ease;
 }
@@ -717,7 +741,7 @@ body {
 }
 
 @keyframes bfFlowDash {
-  from { stroke-dashoffset: 42; }
+  from { stroke-dashoffset: var(--dash-cycle, 42); }
   to { stroke-dashoffset: 0; }
 }
 
@@ -845,14 +869,14 @@ body {
   border-color: rgba(239, 68, 68, 0.45);
 }
 
-/* Make the 5th plant card span cleanly or sit compactly */
+/* Keep the 5th plant card's visual frame IDENTICAL in proportion to cards 1-4 */
 .plant-card:nth-child(5) {
   grid-column: span 2;
 }
 
 .plant-card:nth-child(5) .plant-body-row {
   display: grid;
-  grid-template-columns: 120px minmax(0, 1fr);
+  grid-template-columns: calc(50% - 5px) minmax(0, 1fr);
   gap: 12px;
   align-items: center;
 }
@@ -909,7 +933,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: filter 0.3s ease, opacity 0.25s ease;
+  opacity: calc(1 - var(--xray-opacity));
+  transition: filter 0.3s ease, opacity 0.16s ease;
 }
 
 .plant-svg-layer svg {
@@ -926,7 +951,7 @@ body {
   object-fit: contain;
   opacity: var(--xray-opacity);
   pointer-events: none;
-  transition: opacity 0.18s ease, filter 0.3s ease;
+  transition: opacity 0.16s ease, filter 0.3s ease;
 }
 
 .plant-offline-scrim {
@@ -968,16 +993,19 @@ body {
   opacity: 1;
 }
 
-/* Semantic Espresso SVG Part Animations */
-.plant-card .bf-role-rotor {
-  transform-box: fill-box;
-  transform-origin: center;
+/* Semantic Espresso SVG Part Animations — rigid hub-pivoted rotor assembly ONLY! */
+.plant-card .bf-rotor-assembly {
   animation: bfRotorSpin var(--rotor-duration, 3.2s) linear infinite;
 }
 
-.plant-card.is-offline .bf-role-rotor,
-.plant-card.is-idle .bf-role-rotor {
+.plant-card.is-offline .bf-rotor-assembly,
+.plant-card.is-idle .bf-rotor-assembly {
   animation-play-state: paused;
+}
+
+.plant-slider:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 @keyframes bfRotorSpin {
@@ -1252,19 +1280,24 @@ body {
 
 .espresso-chart-canvas {
   min-height: 84px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width: 100%;
+  display: block;
   border-radius: var(--radius-sm);
   overflow: hidden;
 }
 
 .espresso-chart-canvas svg {
   width: 100%;
-  max-height: 280px;
   height: auto;
+  display: block;
   background: #ffffff;
   border-radius: 8px;
+}
+
+.weather-honesty-note {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  margin-top: -4px;
 }
 
 .prompt-details {
