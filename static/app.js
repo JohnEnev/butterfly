@@ -167,6 +167,7 @@ function bindStaticEvents() {
     const pct = Number(xraySlider.value);
     document.documentElement.style.setProperty("--xray-opacity", (pct / 100).toFixed(2));
     $("xray-pct-label").textContent = `${pct}%`;
+    document.body.classList.toggle("is-xray-blending", pct > 2);
   });
 
   $("generate-espresso-chart-btn").addEventListener("click", generateLiveEspressoChart);

@@ -21,7 +21,7 @@
   --accent-violet: #a78bfa;
   --accent-teal: #2dd4bf;
 
-  --xray-opacity: 0.18;
+  --xray-opacity: 0;
   --radius-lg: 14px;
   --radius-md: 10px;
   --radius-sm: 7px;
@@ -1001,6 +1001,12 @@ body {
 .plant-card.is-offline .bf-rotor-assembly,
 .plant-card.is-idle .bf-rotor-assembly {
   animation-play-state: paused;
+}
+
+/* Align spinning vector blades pixel-for-pixel with static 3D photo while blending */
+body.is-xray-blending .plant-card .bf-rotor-assembly {
+  animation: none !important;
+  transform: rotate(0deg);
 }
 
 .plant-slider:disabled {
