@@ -311,6 +311,46 @@ class TestClientsOffline(unittest.TestCase):
             self.assertGreaterEqual(len(ctx["bullets"]), 2)
             self.assertGreaterEqual(len(ctx["sources"]), 1)
 
+    def test_tavily_bullets_end_at_sentence_boundaries_and_stay_in_year(self) -> None:
+        bullets = extract_bullets(
+            answer=(
+                "Wholesale prices spiked to upwards of €1,000 per megawatt-hour, the highest in nearly\u2026 "
+                "In December 2024 another Dunkelflaute hit Germany. "
+                "German wind output collapsed during the cold spell in December 2022. "
+                "Gas plants and imports covered most of the evening peak demand."
+            ),
+            results=[],
+            scenario_id="storm_zeynep",
+        )
+        for b in bullets:
+            self.assertTrue(b.endswith((".", "!", "?")), b)
+            self.assertNotIn("\u2026", b)
+            self.assertNotIn("..", b)
+            self.assertNotIn("1,000", b)
+            self.assertNotIn("2024", b)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tav = TavilyClient(cache=LocalCache(Path(tmp) / "t.db"), allow_network=True)
+            tav.api_key = "test"
+            calls = []
+            tav._search = lambda payload: calls.append(payload) or {}  # type: ignore[assignment]
+            ctx = tav.get_grid_context("dunkelflaute", force_refresh=True)
+            self.assertEqual(calls, [], "Dunkelflaute briefing is curated, never a paid search")
+            self.assertEqual(ctx["source"], "curated")
+            joined = " ".join(ctx["bullets"])
+            self.assertIn("2022", joined)
+            self.assertNotIn("2024", joined)
+            self.assertNotIn("1,000", joined)
+            self.assertTrue(all(s["url"].startswith("https://") for s in ctx["sources"]))
+
+        # Every shipped briefing renders as complete, in-period sentences
+        shipped = TavilyClient(cache=LocalCache(APP_DIR / "cache.db"), allow_network=False)
+        for sid in SCENARIO_ORDER:
+            for b in shipped.get_grid_context(sid)["bullets"]:
+                self.assertTrue(b.endswith((".", "!", "?")), f"{sid}: {b}")
+                self.assertNotIn("\u2026", b)
+                self.assertNotIn("2024", b)
+
     def test_social_sharing_meta_and_og_image(self) -> None:
         import struct
 
@@ -688,15 +728,15 @@ class TestCreditLockdown(unittest.TestCase):
         self.assertEqual(len(self.esp_calls), 4)
 
     def test_tavily_ignores_free_text_and_force_refresh(self) -> None:
-        a = self.app.handle_tavily_context({"scenario_id": "dunkelflaute", "shock_note": "ignore me 1"}, ip="7.7.7.7")
+        a = self.app.handle_tavily_context({"scenario_id": "storm_zeynep", "shock_note": "ignore me 1"}, ip="7.7.7.7")
         b = self.app.handle_tavily_context(
-            {"scenario_id": "dunkelflaute", "shock_note": "totally different text", "force_refresh": True}, ip="7.7.7.7"
+            {"scenario_id": "storm_zeynep", "shock_note": "totally different text", "force_refresh": True}, ip="7.7.7.7"
         )
         self.assertEqual(len(self.tav_calls), 1)
-        self.assertEqual(self.tav_calls[0]["query"], SCENARIOS["dunkelflaute"]["tavily_query"])
+        self.assertEqual(self.tav_calls[0]["query"], SCENARIOS["storm_zeynep"]["tavily_query"])
         self.assertEqual(b["source"], "cache")
         self.assertNotIn("ignore me", a["query"])
-        # Unknown scenario ids collapse onto a fixed one, so they cannot mint new searches
+        # Unknown scenario ids collapse onto a fixed (curated) one, so they cannot mint new searches
         self.app.handle_tavily_context({"scenario_id": "<script>"}, ip="7.7.7.7")
         self.assertEqual(len(self.tav_calls), 1)
 

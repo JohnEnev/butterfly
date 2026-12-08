@@ -44,9 +44,9 @@ _BLOCKED_DOMAINS = (
 
 SCENARIO_FALLBACK_BULLETS: dict[str, list[str]] = {
     "dunkelflaute": [
-        "During December 2022 winter Dunkelflaute spells, stagnant high pressure collapsed German wind output below 10 GW while sub-zero cold spiked heating demand.",
-        "Day-ahead EPEX SPOT wholesale prices surged past €350/MWh during peak evening hours as gas peakers, lignite backup, and imports from France and Norway balanced the grid.",
-        "Trapped winter inversion layers also elevate urban PM2.5 particulate levels across Central Europe, a clear meteorological signature visible in sensor telemetry.",
+        "From 10 to 18 December 2022 Germany sat under calm, cloudy and extremely cold conditions linked to a Greenland Blocking weather regime, with wind and solar output particularly low from 9 to 18 December.",
+        "On 13 December 2022 the German day-ahead price peaked at €665.01/MWh between 5pm and 6pm, the highest hourly price of the fourth quarter.",
+        "Even in that peak hour Germany exported 4.7 GWh more electricity than it imported, according to the Bundesnetzagentur's SMARD platform.",
     ],
     "storm_zeynep": [
         "Storm Zeynep (Eunice) in February 2022 propelled German wind generation past 45 GW, supplying over 60% of national electricity demand for consecutive days.",
@@ -67,8 +67,8 @@ SCENARIO_FALLBACK_BULLETS: dict[str, list[str]] = {
 
 SCENARIO_FALLBACK_SOURCES: dict[str, list[dict[str, str]]] = {
     "dunkelflaute": [
-        {"title": "Fraunhofer ISE Energy-Charts — Germany Power Generation & Prices", "url": "https://energy-charts.info/"},
-        {"title": "ENTSO-E Transparency Platform — Cross-Border Physical Flows", "url": "https://transparency.entsoe.eu/"},
+        {"title": "SMARD (Bundesnetzagentur) — Electricity market in the fourth quarter of 2022", "url": "https://www.smard.de/page/en/topic-article/5892/210024"},
+        {"title": "KIT IMK-TRO — Using weather regimes to better predict Dunkelflauten in Germany?", "url": "https://www.imktro.kit.edu/english/12085.php"},
     ],
     "storm_zeynep": [
         {"title": "ENTSO-E Transparency Platform — Wind Generation & Exports", "url": "https://transparency.entsoe.eu/"},
@@ -83,6 +83,12 @@ SCENARIO_FALLBACK_SOURCES: dict[str, list[dict[str, str]]] = {
         {"title": "EU Agency for the Cooperation of Energy Regulators (ACER)", "url": "https://www.acer.europa.eu/"},
     ],
 }
+
+
+# Scenarios whose briefing is hand-written from verified sources instead of a live search
+# (date-filtered Tavily results for Dec 2022 were generic, and undated ones pulled in the
+# Dec 2024 episode). These never trigger a paid call.
+CURATED_ONLY_SCENARIOS = {"dunkelflaute"}
 
 
 def scrub_html(raw: str) -> str:
@@ -104,32 +110,57 @@ def _is_blocked_url(url: str) -> bool:
     return any(dom in low for dom in _BLOCKED_DOMAINS)
 
 
+_ELLIPSIS_RE = re.compile(r"(?:\u2026|\.\.\.)")
+_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_LEADIN_RE = re.compile(r"^(?:according to (?:the )?sources?,?\s*|the sources (?:say|indicate) that\s*)", re.IGNORECASE)
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split into sentences, dropping fragments that were truncated with an ellipsis."""
+    out: list[str] = []
+    for chunk in _ELLIPSIS_RE.split(text):
+        # Whatever precedes an ellipsis is cut off; keep only its complete sentences
+        parts = _SENT_SPLIT_RE.split(chunk.strip())
+        for part in parts:
+            part = part.strip()
+            if part and part[-1] in ".!?":
+                out.append(part)
+    return out
+
+
 def _trim_bullet(text: str, max_len: int = 240) -> str:
-    """Keep complete sentences cleanly; only trim if genuinely excessive."""
+    """Return a complete sentence (or run of sentences) <= max_len, or "" if impossible.
+    Never cuts mid-sentence and never emits a truncated '…' fragment."""
     cleaned = scrub_html(text).lstrip("-•*0123456789.) ").strip()
-    if not cleaned:
+    cleaned = _LEADIN_RE.sub("", cleaned).strip()
+    if cleaned:
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    if not cleaned or _ELLIPSIS_RE.search(cleaned):
+        return ""
+    if cleaned[-1] not in ".!?":
         return ""
     if len(cleaned) <= max_len:
-        if cleaned[-1] not in ".!?":
-            cleaned += "."
         return cleaned
-    # Try cutting cleanly at the last sentence boundary within max_len
     window = cleaned[:max_len]
     for sep in (". ", "! ", "? "):
         idx = window.rfind(sep)
         if idx >= 60:
             return window[: idx + 1].strip()
-    # Otherwise cut cleanly on a clause boundary rather than mid-word
-    cut = window.rsplit(" ", 1)[0].rstrip(",;:-")
-    return cut + "."
+    return ""
+
+
+def _mentions_other_year(text: str, allowed_years: set[str]) -> bool:
+    years = set(_YEAR_RE.findall(text))
+    return bool(years) and not years <= allowed_years
 
 
 def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str) -> list[str]:
+    sc = get_scenario(scenario_id)
+    allowed_years = {str(y) for y in sc.get("tavily_years", [sc["date"][:4]])}
     candidates: list[str] = []
     clean_ans = scrub_html(answer)
     if clean_ans:
-        for sent in _SENT_SPLIT_RE.split(clean_ans):
-            s = sent.strip()
+        for s in _split_sentences(clean_ans):
             if len(s) >= 28 and not _META_FILLER_RE.search(s):
                 candidates.append(s)
 
@@ -139,8 +170,7 @@ def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str
         snip = scrub_html(item.get("snippet", ""))
         if not snip:
             continue
-        for sent in _SENT_SPLIT_RE.split(snip):
-            s = sent.strip()
+        for s in _split_sentences(snip):
             if len(s) >= 34 and not _META_FILLER_RE.search(s):
                 candidates.append(s)
                 break
@@ -151,6 +181,8 @@ def extract_bullets(answer: str, results: list[dict[str, Any]], scenario_id: str
         b = _trim_bullet(c)
         key = b[:40].lower()
         if len(b) < 28 or key in seen or _META_FILLER_RE.search(b):
+            continue
+        if _mentions_other_year(b, allowed_years):
             continue
         seen.add(key)
         bullets.append(b)
@@ -194,7 +226,7 @@ class TavilyClient:
         raw_bullets = [
             b for b in (cached.get("bullets") or []) if b and not _META_FILLER_RE.search(str(b))
         ]
-        bullets = extract_bullets(" ".join(raw_bullets), [], scenario_id)
+        bullets = extract_bullets(" ".join(str(b) for b in raw_bullets), [], scenario_id)
         return {
             **cached,
             "bullets": bullets,
@@ -212,12 +244,27 @@ class TavilyClient:
         so at most 4 distinct searches can ever be made and all are served from cache."""
         sc = get_scenario(scenario_id)
         query = sc["tavily_query"]
-        digest = hashlib.sha256(f"{sc['id']}|".encode("utf-8")).hexdigest()[:16]
-        cache_key = f"tavily_v2:{digest}"
-        legacy_key = f"tavily_v1:{digest}"
+        if sc["id"] in CURATED_ONLY_SCENARIOS:
+            return {
+                "scenario_id": sc["id"],
+                "scenario_name": sc["name"],
+                "query": query,
+                "bullets": list(SCENARIO_FALLBACK_BULLETS[sc["id"]]),
+                "sources": list(SCENARIO_FALLBACK_SOURCES[sc["id"]]),
+                "elapsed_ms": 0.0,
+                "source": "curated",
+            }
+        start_date = sc.get("tavily_start_date")
+        end_date = sc.get("tavily_end_date")
+        digest = hashlib.sha256(f"{sc['id']}|{query}|{start_date}|{end_date}".encode("utf-8")).hexdigest()[:16]
+        cache_key = f"tavily_v3:{digest}"
+        legacy_digest = hashlib.sha256(f"{sc['id']}|".encode("utf-8")).hexdigest()[:16]
+        legacy_keys = [f"tavily_v2:{legacy_digest}", f"tavily_v1:{legacy_digest}"]
 
         if not force_refresh:
-            cached = self.cache.get_tavily(cache_key) or self.cache.get_tavily(legacy_key)
+            cached = self.cache.get_tavily(cache_key)
+            for lk in legacy_keys:
+                cached = cached or self.cache.get_tavily(lk)
             if cached:
                 return self._clean_cached_payload(cached, sc["id"])
 
@@ -231,6 +278,11 @@ class TavilyClient:
                 "include_answer": True,
                 "max_results": 5,
             }
+            # Restrict to coverage published around the event (keeps later episodes out)
+            if start_date:
+                payload["start_date"] = start_date
+            if end_date:
+                payload["end_date"] = end_date
             t0 = time.monotonic()
             try:
                 body = self._search(payload)
@@ -249,6 +301,7 @@ class TavilyClient:
                     "scenario_id": sc["id"],
                     "scenario_name": sc["name"],
                     "query": query,
+                    "date_range": [start_date, end_date],
                     "bullets": bullets,
                     "sources": [{"title": r["title"], "url": r["url"]} for r in results if r.get("url")][:3],
                     "elapsed_ms": elapsed_ms,

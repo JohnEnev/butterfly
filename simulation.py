@@ -90,7 +90,10 @@ SCENARIOS: dict[str, dict[str, Any]] = {
                 "avg_pm25": 16.2,
             },
         },
-        "tavily_query": "Germany Europe winter Dunkelflaute December 2022 electricity wholesale price EPEX wind lull",
+        "tavily_query": "Germany Dunkelflaute December 2022 cold snap low wind electricity prices",
+        "tavily_start_date": "2022-12-01",
+        "tavily_end_date": "2023-01-31",
+        "tavily_years": ["2022", "2023"],
     },
     "storm_zeynep": {
         "id": "storm_zeynep",
