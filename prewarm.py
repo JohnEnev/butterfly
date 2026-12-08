@@ -5,7 +5,7 @@ for instant, rock-solid hackathon demos.
 Prewarms (paced 1.5s apart):
   1. All 4 ClickHouse `environmental.sensors` weather scenarios
   2. All 6 core F13 Espresso SVGs (Europe map + 5 `photo: true` power plants)
-  3. 1 sample Espresso stacked-bar Energy Mix chart (Dunkelflaute Baseline vs Wind -50%)
+  3. Espresso mix charts for DEMO_CHART_STATES (Dunkelflaute / Storm Zeynep, wind -50%)
   4. Tavily real-world grid context for all 4 scenarios
 
 Usage:
@@ -20,8 +20,15 @@ import time
 
 from clickhouse_client import ClickHouseClient, LocalCache, load_dotenv
 from espresso_client import CORE_ASSET_ORDER, EspressoClient
-from simulation import SCENARIO_ORDER, simulate_grid
+from simulation import SCENARIO_ORDER
+from server import ButterflyApp
 from tavily_client import TavilyClient
+
+# What-if states whose Espresso chart ships pre-generated in cache.db
+DEMO_CHART_STATES = [
+    {"scenario_id": "dunkelflaute", "controls": {"wind": {"scale": 50, "online": True}}},
+    {"scenario_id": "storm_zeynep", "controls": {"wind": {"scale": 50, "online": True}}},
+]
 
 
 def main() -> int:
@@ -76,29 +83,22 @@ def main() -> int:
                 print(f"  ERR {aid:12s} | {exc}")
             time.sleep(args.pace)
 
-        # 3. Sample Espresso stacked bar mix chart (Dunkelflaute Baseline vs Wind -50%)
-        print("\n[3/4] Prewarming 1 sample Espresso stacked-bar Energy Mix chart...")
-        weather = ch.get_scenario_weather("dunkelflaute", force_refresh=False)
-        sim = simulate_grid(
-            "dunkelflaute",
-            raw_controls={"wind": {"scale": 50, "online": True}},
-            weather_regions=weather["regions"],
-        )
-        chart = esp.generate_mix_chart(
-            baseline_gw=sim["mix_summary"]["baseline_gw"],
-            simulated_gw=sim["mix_summary"]["simulated_gw"],
-            scenario_name="Winter Dunkelflaute",
-            force_refresh=args.force,
-        )
-        if not chart["is_fallback"]:
-            print(
-                f"  OK  mix_chart    | source={chart['source']:14s} | latency={chart['latency_ms']:7.1f} ms | "
-                f"paths={chart['path_count']:4d}"
-            )
-        else:
-            failures += 1
-            print(f"  ERR mix_chart    | fallback | {chart.get('error')}")
-        time.sleep(args.pace)
+        # 3. Espresso mix charts for the demo states, built through the exact server code
+        #    path (same weather, same whole-GW prompt) so the cache key always matches.
+        print(f"\n[3/4] Prewarming {len(DEMO_CHART_STATES)} Espresso stacked-bar mix charts...")
+        app = ButterflyApp(allow_network=True)
+        app.espresso.min_interval_s = args.pace
+        for state in DEMO_CHART_STATES:
+            chart = app.handle_espresso_chart(dict(state, force_refresh=args.force), ip="prewarm", admin=True)
+            if not chart["is_fallback"]:
+                print(
+                    f"  OK  {state['scenario_id']:16s} | source={chart['source']:14s} | "
+                    f"latency={chart['latency_ms']:7.1f} ms | paths={chart['path_count']:4d}"
+                )
+            else:
+                failures += 1
+                print(f"  ERR {state['scenario_id']:16s} | fallback | {chart.get('error')}")
+            time.sleep(args.pace)
 
     # 4. Tavily live web context
     if not args.skip_tavily:

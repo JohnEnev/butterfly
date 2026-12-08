@@ -681,6 +681,31 @@ class TestCreditLockdown(unittest.TestCase):
         self.app.handle_tavily_context({"scenario_id": "<script>"}, ip="7.7.7.7")
         self.assertEqual(len(self.tav_calls), 1)
 
+    def test_committed_chart_cache_is_reachable(self) -> None:
+        """Every chart stored in the shipped cache.db must be servable: its key must be
+        the hash of its prompt and that prompt must be what the server builds for a
+        demo state (the old cached chart used a stale prompt format and always missed)."""
+        import hashlib
+        import sqlite3
+
+        from prewarm import DEMO_CHART_STATES
+
+        shipped = sqlite3.connect(str(APP_DIR / "cache.db"))
+        rows = shipped.execute("SELECT cache_key, prompt, svg_file FROM espresso_cache WHERE kind = 'chart'").fetchall()
+        shipped.close()
+        app = ButterflyApp(cache_db=APP_DIR / "cache.db", assets_dir=APP_DIR / "assets", allow_network=False)
+        demo_prompts = {
+            app.handle_espresso_chart(dict(st), ip="test")["prompt"]: st for st in DEMO_CHART_STATES
+        }
+        for cache_key, prompt, svg_file in rows:
+            digest = hashlib.sha256(f"chart|0|{prompt.strip()}".encode("utf-8")).hexdigest()[:16]
+            self.assertEqual(cache_key, f"chart:{digest}")
+            self.assertIn(prompt, demo_prompts, "cached chart is not reachable from any demo state")
+            self.assertTrue((APP_DIR / "assets" / svg_file).exists())
+        for prompt, st in demo_prompts.items():
+            if any(r[1] == prompt for r in rows):
+                self.assertEqual(app.handle_espresso_chart(dict(st), ip="test")["source"], "espresso-cache")
+
     def test_rate_limiter_window_and_global_cap(self) -> None:
         rl = RateLimiter(per_ip=2, window_s=60, global_max=3)
         self.assertTrue(rl.allow("a"))
