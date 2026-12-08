@@ -263,6 +263,7 @@ def build_scenario_weather_sql(scenario_id: str) -> str:
         "    count() AS readings,\n"
         "    uniq(sensor_id) AS sensors,\n"
         "    round(avgIf(temperature, temperature > -40 AND temperature < 55), 2) AS avg_temp_c,\n"
+        "    round(quantileIf(0.9)(temperature, temperature > -40 AND temperature < 55), 2) AS p90_temp_c,\n"
         "    round(avgIf(humidity, humidity >= 0 AND humidity <= 100), 1) AS avg_humidity_pct,\n"
         "    round(avgIf(pressure / 100.0, pressure > 94000 AND pressure < 106000), 1) AS avg_pressure_hpa,\n"
         "    round(avgIf(P2, P2 >= 0 AND P2 < 500), 1) AS avg_pm25\n"
@@ -343,9 +344,13 @@ class ClickHouseClient:
                 "readings": int(row.get("readings") or fallback_r["readings"]),
                 "sensors": int(row.get("sensors") or fallback_r["sensors"]),
                 "avg_temp_c": _safe_float(row.get("avg_temp_c"), fallback_r["avg_temp_c"]),
+                # 90th-percentile reading = daily-high proxy (daily means hide afternoon heat)
+                "p90_temp_c": _safe_float(row.get("p90_temp_c"), None) if row.get("p90_temp_c") is not None else None,
                 "avg_humidity_pct": _safe_float(row.get("avg_humidity_pct"), fallback_r["avg_humidity_pct"]),
                 "avg_pressure_hpa": _safe_float(row.get("avg_pressure_hpa"), fallback_r["avg_pressure_hpa"]),
                 "avg_pm25": _safe_float(row.get("avg_pm25"), fallback_r["avg_pm25"]),
+                # Sensors report station pressure (not reduced to sea level)
+                "pressure_basis": "station",
             }
         return out
 
@@ -353,8 +358,8 @@ class ClickHouseClient:
         sc = get_scenario(scenario_id)
         sql = build_scenario_weather_sql(sc["id"])
         digest = hashlib.sha256(f"{sc['id']}|{sc['timestamp_start']}".encode("utf-8")).hexdigest()[:16]
-        cache_key = f"ch_v2:{digest}"
-        legacy_key = f"ch_v1:{digest}"
+        cache_key = f"ch_v3:{digest}"
+        legacy_key = f"ch_v2:{digest}"
 
         if not force_refresh:
             t0 = time.monotonic()
@@ -368,6 +373,10 @@ class ClickHouseClient:
                     moved = dict(regions.pop("Alps_Nordic"))
                     moved["region"] = "Alpine_Hydro"
                     regions["Alpine_Hydro"] = moved
+                for rdata in regions.values():
+                    # Every cached row came from live sensors -> station pressure
+                    if isinstance(rdata, dict):
+                        rdata.setdefault("pressure_basis", "station")
                 return {
                     "scenario_id": sc["id"],
                     "table": DATASET_TABLE,
