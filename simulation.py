@@ -1,16 +1,21 @@
 """
-Butterfly — European Power Grid Merit-Order Simulation Engine.
+Butterfly — European Power Grid What-If Simulation Engine.
 
-Conservation-of-energy merit-order dispatch model calibrated to realistic German
-& European ENTSO-E / Fraunhofer ISE capacities, marginal costs (EUR/MWh), IPCC
-carbon intensities (gCO2/kWh), and physical cross-border interconnector limits:
-  - FR <-> DE max 3.5 GW  (derated in July river heatwave)
-  - NO <-> DE max 1.4 GW  (NordLink HVDC)
-  - PL <-> DE max 2.0 GW
-  - FR -> IT  max 3.2 GW  (structural Alpine export from France to Italy)
-  - ES <-> FR max 2.8 GW
+Simplified, illustrative merit-order dispatch for Germany. Parameters (fleet sizes,
+marginal costs in EUR/MWh, carbon intensities in gCO2/kWh, interconnector limits) are
+round numbers *inspired by* ENTSO-E, Fraunhofer ISE Energy-Charts and IPCC lifecycle
+figures; they are not a calibrated market model.
 
-Strict Conservation Guarantee (holds to 0.1 GW under EVERY scenario & shock):
+  - Must-run lignite floor, then every other unit (renewables, nuclear, hydro, gas
+    CCGT/OCGT blocks, coal blocks and import offers from 9 neighbours) dispatched
+    cheapest-first; price = marginal cost of the last unit needed, coupled to the
+    neighbours' bid when Germany exports, plus scarcity pricing when load is unserved.
+  - German import NTCs: FR 3.5, NO 1.4, PL 2.0, NL 3.0, BE 1.0, DK 2.5, CZ 1.5,
+    AT 3.0, CH 1.5 GW (~19 GW). NL/BE/DK/CZ/AT/CH are aggregated as "Other neighbours".
+  - ClickHouse air-quality sensor readings (temperature, station pressure, humidity,
+    PM2.5) nudge demand, wind and solar around each scenario's documented values.
+
+Energy balance holds for every scenario & shock:
   german_demand_gw == domestic_supply_gw + de_net_import_gw + unserved_load_gw
 
 Pure Python stdlib only. Executes in < 1 ms.
@@ -41,7 +46,10 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "solar barely registered — requiring lignite baseload, gas peakers, and maximum cross-border imports."
         ),
         "solar_elevation_gw": 2.0,
-        "wind_base_gw": 6.2,
+        "wind_base_gw": 5.4,
+        "documented_high_c": -1.0,
+        # Wide-area cold calm: neighbours are short too, so only part of the NTC is offered
+        "import_availability": 0.55,
         "gas_price_base_eur": 245.0,
         "coal_price_base_eur": 295.0,
         "fallback_weather": {
@@ -101,6 +109,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         ),
         "solar_elevation_gw": 5.8,
         "wind_base_gw": 42.5,
+        "documented_high_c": 10.0,
+        "import_availability": 1.0,
         "gas_price_base_eur": 125.0,
         "coal_price_base_eur": 155.0,
         "fallback_weather": {
@@ -160,6 +170,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         ),
         "solar_elevation_gw": 34.0,
         "wind_base_gw": 12.6,
+        "documented_high_c": 35.0,
+        "import_availability": 0.85,
         "gas_price_base_eur": 195.0,
         "coal_price_base_eur": 235.0,
         "fallback_weather": {
@@ -219,6 +231,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         ),
         "solar_elevation_gw": 8.6,
         "wind_base_gw": 23.0,
+        "documented_high_c": 7.0,
+        "import_availability": 0.85,
         "gas_price_base_eur": 120.0,
         "coal_price_base_eur": 152.0,
         "fallback_weather": {
@@ -265,14 +279,49 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 
 SCENARIO_ORDER = ["dunkelflaute", "storm_zeynep", "summer_heatwave", "balanced_spring"]
 
-# Physical Interconnector Capacities (ENTSO-E realistic limits, GW)
+# Physical Interconnector Capacities (illustrative NTC-style limits, GW)
 INTERCONNECTOR_CAPS = {
     "de_fr": 3.5,  # France <-> Germany
     "de_no": 1.4,  # Norway <-> Germany (NordLink HVDC)
     "de_pl": 2.0,  # Poland <-> Germany
     "fr_es": 2.8,  # Spain <-> France
     "fr_it": 3.2,  # France -> Italy (structural Alpine export)
+    "de_other": 12.5,  # NL+BE+DK+CZ+AT+CH aggregated (not drawn on the map overlay)
 }
+
+# All German borders, roughly realistic import NTCs (GW). Total ~19 GW.
+# offer = how the neighbour prices exports into DE: ("gas", k) -> k x scenario gas cost,
+# ("gas+", eur) -> gas cost + eur, ("coal+", eur) -> coal cost + eur.
+# carbon = typical marginal import carbon intensity (gCO2/kWh).
+DE_BORDERS: dict[str, dict[str, Any]] = {
+    "NO": {"ntc": 1.4, "offer": ("gas", 0.60), "carbon": 24.0, "flow_id": "de_no"},
+    "DK": {"ntc": 2.5, "offer": ("gas", 0.70), "carbon": 150.0, "flow_id": "de_other"},
+    "FR": {"ntc": 3.5, "offer": ("gas", 0.80), "carbon": 60.0, "flow_id": "de_fr"},
+    "CH": {"ntc": 1.5, "offer": ("gas", 0.85), "carbon": 40.0, "flow_id": "de_other"},
+    "AT": {"ntc": 3.0, "offer": ("gas", 0.90), "carbon": 150.0, "flow_id": "de_other"},
+    "NL": {"ntc": 3.0, "offer": ("gas+", 8.0), "carbon": 400.0, "flow_id": "de_other"},
+    "BE": {"ntc": 1.0, "offer": ("gas+", 8.0), "carbon": 200.0, "flow_id": "de_other"},
+    "CZ": {"ntc": 1.5, "offer": ("coal+", 5.0), "carbon": 600.0, "flow_id": "de_other"},
+    "PL": {"ntc": 2.0, "offer": ("coal+", 15.0), "carbon": 750.0, "flow_id": "de_pl"},
+}
+OTHER_NEIGHBOURS = [c for c, b in DE_BORDERS.items() if b["flow_id"] == "de_other"]
+OTHER_NEIGHBOURS_LABEL = "Other neighbours"
+DE_TOTAL_IMPORT_NTC_GW = round(sum(b["ntc"] for b in DE_BORDERS.values()), 1)
+
+# Station-level (not sea-level) mean pressure of the German sensor network across the
+# four scenario days (989-995 hPa). Live sensor pressure is compared to this, never to 1013.
+DE_STATION_PRESSURE_REF_HPA = 990.0
+
+# Neighbours absorb German surplus while it is cheaper than their own marginal plant:
+# export bid = this fraction of the scenario gas cost (= cheapest import offer level).
+EXPORT_BID_GAS_FRACTION = 0.60
+
+# Fleet blocks for the merit order (fraction of the available fleet, cost multiplier)
+GAS_BLOCKS = [("ccgt", 0.60, 1.00), ("ocgt", 0.40, 1.35)]
+COAL_FLEX_BLOCKS = [("lignite_flex", 10.0, 1.00), ("hard_coal", 9.0, 1.15)]
+SCARCITY_BASE_EUR = 400.0
+SCARCITY_PER_GW_EUR = 60.0
+PRICE_CAP_EUR = 4000.0
 
 # ---------------------------------------------------------------------------
 # Power Plant Fleet Metadata (German Domestic Fleet + Auto-Dispatched Coal/Lignite)
@@ -454,17 +503,37 @@ def derive_weather_conditions(
     de_pm25 = float(de.get("avg_pm25", 10.0))
     fr_temp = float(fr.get("avg_temp_c", 7.0))
     pl_temp = float(pl.get("avg_temp_c", 3.0))
+    documented_high = float(sc.get("documented_high_c", de_temp))
 
-    # 1. German electricity demand (GW): ~60 GW nominal + cold heating / hot cooling
+    # Daily-high proxy: the sensor network's 90th-percentile temperature when the query
+    # returned it; otherwise blend the daily mean with the scenario's documented high.
+    def _high(region: dict[str, Any], mean_c: float) -> tuple[float, str]:
+        p90 = region.get("p90_temp_c")
+        if p90 is not None:
+            try:
+                return float(p90), "sensor_p90"
+            except (TypeError, ValueError):
+                pass
+        return 0.5 * mean_c + 0.5 * documented_high, "blend_documented"
+
+    de_high, high_source = _high(de, de_temp)
+    fr_high, _ = _high(fr, fr_temp)
+
+    # 1. German electricity demand (GW): ~60 GW nominal + heating (daily mean) + cooling (daily high)
     heating_gw = max(0.0, (12.0 - de_temp) * 0.56)
-    cooling_gw = max(0.0, (de_temp - 22.0) * 0.55)
+    cooling_gw = max(0.0, (de_high - 24.0) * 0.40)
     demand_gw = round(_clamp(60.0 + heating_gw + cooling_gw, 56.0, 74.0), 1)
 
-    # 2. German Wind available capacity (GW): barometric pressure & PM2.5 stagnation
-    # Guard against raw station elevation pressure bias by clamping pressure delta sensibly
-    press_delta = _clamp(1013.0 - de_press, -18.0, 22.0)
+    # 2. German wind (GW): scenario base nudged by the pressure anomaly. Live sensors report
+    # *station* pressure (967-995 hPa), so compare against the network's own station mean;
+    # the sea-level fallback snapshot defines the scenario itself (anomaly 0).
+    if de.get("pressure_basis") == "station":
+        press_anom = de_press - DE_STATION_PRESSURE_REF_HPA
+    else:
+        press_anom = 0.0
+    wind_press_adj = _clamp(-press_anom * 0.25, -3.0, 3.0)
     stagnation_penalty = _clamp((de_pm25 - 14.0) * 0.14, 0.0, 2.5)
-    wind_avail = round(_clamp(sc["wind_base_gw"] + press_delta * 0.14 - stagnation_penalty, 3.8, 52.0), 1)
+    wind_avail = round(_clamp(sc["wind_base_gw"] + wind_press_adj - stagnation_penalty, 3.0, 52.0), 1)
 
     # 3. German Solar PV available capacity (GW)
     cloud_factor = _clamp(1.10 - (de_hum - 45.0) * 0.004, 0.78, 1.10)
@@ -481,12 +550,16 @@ def derive_weather_conditions(
     coal_avail = 29.0
     coal_must_run_gw = 10.0
 
-    # 7. French nuclear thermal river-cooling derating on FR->DE interconnector in summer heatwaves
-    fr_de_import_cap = INTERCONNECTOR_CAPS["de_fr"]
+    # 7. French nuclear river-cooling derating (driven by the French daily high)
     fr_derate_gw = 0.0
-    if fr_temp > 26.0:
-        fr_derate_gw = round(_clamp((fr_temp - 26.0) * 0.25, 0.0, 1.5), 1)
-        fr_de_import_cap = round(max(1.8, INTERCONNECTOR_CAPS["de_fr"] - fr_derate_gw), 1)
+    if fr_high > 26.0:
+        fr_derate_gw = round(_clamp((fr_high - 26.0) * 0.25, 0.0, 1.5), 1)
+
+    avail_factor = float(sc.get("import_availability", 1.0))
+    import_caps: dict[str, float] = {}
+    for code, border in DE_BORDERS.items():
+        ntc = border["ntc"] - (fr_derate_gw if code == "FR" else 0.0)
+        import_caps[code] = round(max(0.0, ntc) * avail_factor, 2)
 
     return {
         "scenario_id": sc["id"],
@@ -494,11 +567,7 @@ def derive_weather_conditions(
         "gas_price_base_eur": float(sc["gas_price_base_eur"]),
         "coal_price_base_eur": float(sc["coal_price_base_eur"]),
         "coal_must_run_gw": coal_must_run_gw,
-        "interconnector_import_caps": {
-            "de_fr": fr_de_import_cap,
-            "de_no": INTERCONNECTOR_CAPS["de_no"],
-            "de_pl": INTERCONNECTOR_CAPS["de_pl"],
-        },
+        "import_caps_by_border": import_caps,
         "available_gw": {
             "wind": wind_avail,
             "solar": solar_avail,
@@ -509,6 +578,10 @@ def derive_weather_conditions(
         },
         "weather_summary": {
             "de_temp_c": round(de_temp, 1),
+            "de_high_c": round(de_high, 1),
+            "fr_high_c": round(fr_high, 1),
+            "high_temp_source": high_source,
+            "wind_pressure_adj_gw": round(wind_press_adj, 2),
             "de_pressure_hpa": round(de_press, 1),
             "de_humidity_pct": round(de_hum, 1),
             "de_pm25": round(de_pm25, 1),
@@ -523,18 +596,55 @@ def derive_weather_conditions(
     }
 
 
+def _offer_price(border: dict[str, Any], gas_base: float, coal_base: float) -> float:
+    kind, val = border["offer"]
+    if kind == "gas":
+        return gas_base * float(val)
+    if kind == "gas+":
+        return gas_base + float(val)
+    return coal_base + float(val)
+
+
+def build_supply_stack(
+    conditions: dict[str, Any], effective_avail: dict[str, float]
+) -> tuple[float, list[dict[str, Any]]]:
+    """Return (must_run_coal_gw, merit-order stack sorted by marginal cost)."""
+    gas_base = float(conditions["gas_price_base_eur"])
+    coal_base = float(conditions["coal_price_base_eur"])
+    must_run = min(float(conditions["coal_must_run_gw"]), effective_avail["coal"])
+
+    stack: list[dict[str, Any]] = []
+    for pid in ("solar", "wind", "nuclear", "hydro"):
+        stack.append({"unit": pid, "plant": pid, "cost": float(PLANT_BY_ID[pid]["marginal_cost_eur"]), "cap": effective_avail[pid]})
+    for name, frac, mult in GAS_BLOCKS:
+        stack.append({"unit": "gas", "block": name, "plant": "gas", "cost": round(gas_base * mult, 1), "cap": effective_avail["gas"] * frac})
+    coal_room = max(0.0, effective_avail["coal"] - must_run)
+    for name, size, mult in COAL_FLEX_BLOCKS:
+        take = min(size, coal_room)
+        coal_room -= take
+        stack.append({"unit": "coal", "block": name, "plant": "coal", "cost": round(coal_base * mult, 1), "cap": take})
+    for code, border in DE_BORDERS.items():
+        stack.append({
+            "unit": f"import_{code.lower()}",
+            "border": code,
+            "cost": round(_offer_price(border, gas_base, coal_base), 1),
+            "cap": float(conditions["import_caps_by_border"].get(code, 0.0)),
+        })
+    stack = [u for u in stack if u["cap"] > 1e-6]
+    stack.sort(key=lambda u: u["cost"])
+    return must_run, stack
+
+
 def _solve_merit_order(
     conditions: dict[str, Any],
     controls: dict[str, dict[str, Any]],
-    baseline_available_domestic_gw: float | None = None,
+    baseline_dispatch_gw: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     demand_gw = float(conditions["demand_gw"])
     base_avail = conditions["available_gw"]
-    imp_caps = conditions["interconnector_import_caps"]
-    max_net_import_gw = round(imp_caps["de_fr"] + imp_caps["de_no"] + imp_caps["de_pl"], 2)
-    max_net_export_gw = round(
-        INTERCONNECTOR_CAPS["de_fr"] + INTERCONNECTOR_CAPS["de_no"] + INTERCONNECTOR_CAPS["de_pl"], 2
-    )
+    import_caps = conditions["import_caps_by_border"]
+    max_net_import_gw = round(sum(import_caps.values()), 2)
+    max_net_export_gw = DE_TOTAL_IMPORT_NTC_GW
 
     # Effective available domestic capacity per plant after user sliders & breaker toggles
     effective_avail: dict[str, float] = {}
@@ -551,195 +661,155 @@ def _solve_merit_order(
             effective_avail[pid] = round(base_cap, 2)
 
     # -----------------------------------------------------------------------
-    # Conservation-of-Energy Dispatch Stack:
-    # Step 1: Must-run Lignite/Coal baseload floor (10.0 GW) + Zero-marginal Clean
-    #         (Solar, Wind, DE Nuclear, DE Hydro).
-    # Step 2: If domestic baseload + clean exceeds German demand, export surplus
-    #         across interconnectors (up to physical cap 6.9 GW); any excess beyond
-    #         interconnector cap is curtailed.
-    # Step 3: If German demand exceeds Step 1 domestic generation, dispatch:
-    #         a) Mid-merit Lignite/Coal (up to 18 GW total coal -> realistic DE baseload)
-    #         b) Clean Cross-Border Imports (FR nuclear up to 3.5 GW, NO hydro up to 1.4 GW)
-    #         c) Domestic Natural Gas Peakers (up to 22 GW)
-    #         d) Remaining Coal/Lignite Backup (up to 28 GW) + Emergency PL Import (up to 2.0 GW)
-    #         e) Any remaining deficit = Unserved Load (Blackout Risk!)
+    # Simplified merit-order dispatch
+    #   1. Must-run lignite floor (10 GW) runs regardless of price.
+    #   2. Every other unit -- renewables, nuclear, hydro, gas CCGT/OCGT blocks, coal
+    #      blocks and 9 border import offers -- is sorted by marginal cost and
+    #      dispatched cheapest-first until German demand is met.
+    #   3. Neighbours bid for German surplus at `export_bid` (their avoided cost). If
+    #      domestic supply cheaper than that bid exceeds demand, it is exported up to
+    #      the export NTC; beyond that it is backed off / curtailed.
+    #   4. Price = marginal cost of the last unit needed (or the neighbours' bid when
+    #      exports are uncongested); scarcity pricing on top when load is unserved.
     # -----------------------------------------------------------------------
+    gas_base = float(conditions["gas_price_base_eur"])
+    coal_base = float(conditions["coal_price_base_eur"])
+    export_bid = round(EXPORT_BID_GAS_FRACTION * gas_base, 1)
+    must_run, stack = build_supply_stack(conditions, effective_avail)
+
     dispatched: dict[str, float] = {pid: 0.0 for pid in ("solar", "wind", "nuclear", "hydro", "gas", "coal")}
-    coal_must_run = min(float(conditions["coal_must_run_gw"]), effective_avail["coal"])
+    imports: dict[str, float] = {code: 0.0 for code in DE_BORDERS}
+    block_max_cost: dict[str, float] = {}
+    dispatched["coal"] = must_run
 
-    # Step 1: Must-run coal + clean domestic supply
-    dispatched["coal"] = coal_must_run
-    step1_clean_order = ["solar", "wind", "nuclear", "hydro"]
-    # Max generation Germany can absorb = demand + max physical export cap
-    absorption_ceiling = demand_gw + max_net_export_gw
-    running_domestic = dispatched["coal"]
+    def _take(unit: dict[str, Any], gw: float) -> None:
+        if gw <= 0.0:
+            return
+        unit["used"] = unit.get("used", 0.0) + gw
+        if "border" in unit:
+            imports[unit["border"]] += gw
+        else:
+            dispatched[unit["plant"]] += gw
+            block_max_cost[unit["plant"]] = max(block_max_cost.get(unit["plant"], 0.0), unit["cost"])
+
+    remaining = demand_gw - must_run
     marginal_unit = "coal"
+    marginal_cost = coal_base
+    for unit in stack:
+        if remaining <= 1e-9:
+            break
+        take = min(unit["cap"], remaining)
+        _take(unit, take)
+        remaining -= take
+        marginal_unit = unit["unit"]
+        marginal_cost = unit["cost"]
+    unserved_load_gw = round(max(0.0, remaining), 2)
 
-    for pid in step1_clean_order:
-        avail = effective_avail[pid]
-        if avail <= 0.001:
-            continue
-        room = max(0.0, absorption_ceiling - running_domestic)
-        take = min(avail, room)
-        dispatched[pid] = round(take, 2)
-        running_domestic += take
-        if take > 0.01:
-            marginal_unit = pid
+    # Export phase: domestic supply cheaper than the neighbours' bid flows out
+    exported = max(0.0, -remaining)  # must-run alone above demand (edge case)
+    export_congested = False
+    if unserved_load_gw <= 0.0:
+        for unit in stack:
+            if "border" in unit or unit["cost"] >= export_bid:
+                continue
+            leftover = unit["cap"] - unit.get("used", 0.0)
+            if leftover <= 1e-9:
+                continue
+            room = max_net_export_gw - exported
+            if room <= 1e-9:
+                export_congested = True
+                break
+            take = min(leftover, room)
+            _take(unit, take)
+            exported += take
+            marginal_unit = unit["unit"]
+            marginal_cost = max(marginal_cost, unit["cost"])
+            if take < leftover - 1e-9:
+                export_congested = True
+                break
+        exported = round(exported, 2)
+
+    if unserved_load_gw > 0.0:
+        clearing_price = marginal_cost + SCARCITY_BASE_EUR + SCARCITY_PER_GW_EUR * unserved_load_gw
+    elif exported > 0.0 and not export_congested:
+        # Germany's price couples to its neighbours' bid for its surplus
+        clearing_price = export_bid
+        marginal_unit = "export_coupling"
+    elif exported <= 0.0 and marginal_cost < export_bid:
+        # Demand met exactly with cheap supply and spare export room -> neighbours' bid sets price
+        clearing_price = export_bid
+        marginal_unit = "export_coupling"
+    else:
+        clearing_price = marginal_cost
 
     curtailed_gw = round(
         max(0.0, (effective_avail["wind"] + effective_avail["solar"]) - (dispatched["wind"] + dispatched["solar"])),
         2,
     )
 
-    # Cross-border flow accumulators (positive = import into DE, negative = export from DE)
-    fr_to_de = 0.0
-    no_to_de = 0.0
-    pl_to_de = 0.0
-    unserved_load_gw = 0.0
+    # Exports are shared across borders pro rata to NTC
+    exports_by_border = {
+        code: (exported * b["ntc"] / max_net_export_gw if max_net_export_gw > 0 else 0.0)
+        for code, b in DE_BORDERS.items()
+    }
+    net_by_flow: dict[str, float] = {"de_fr": 0.0, "de_no": 0.0, "de_pl": 0.0, "de_other": 0.0}
+    for code, b in DE_BORDERS.items():
+        net_by_flow[b["flow_id"]] += imports[code] - exports_by_border[code]
+    fr_to_de = round(net_by_flow["de_fr"], 2)
+    no_to_de = round(net_by_flow["de_no"], 2)
+    pl_to_de = round(net_by_flow["de_pl"], 2)
+    other_to_de = round(net_by_flow["de_other"], 2)
 
-    if running_domestic > demand_gw + 0.01:
-        # Germany has clean surplus -> Net Exporter!
-        surplus = round(min(max_net_export_gw, running_domestic - demand_gw), 2)
-        # Allocate exports proportionally across DE->FR, DE->PL, DE->NO
-        fr_to_de = -round(min(INTERCONNECTOR_CAPS["de_fr"], surplus * (INTERCONNECTOR_CAPS["de_fr"] / max_net_export_gw)), 2)
-        pl_to_de = -round(min(INTERCONNECTOR_CAPS["de_pl"], surplus * (INTERCONNECTOR_CAPS["de_pl"] / max_net_export_gw)), 2)
-        no_to_de = -round(max(0.0, min(INTERCONNECTOR_CAPS["de_no"], surplus + fr_to_de + pl_to_de)), 2)
-        # Keep marginal_unit as clean wind/solar
-        marginal_unit = "wind" if dispatched["wind"] >= dispatched["solar"] else "solar"
-    else:
-        # Germany needs additional dispatch to meet demand_gw
-        gap = max(0.0, demand_gw - running_domestic)
-
-        # (a) First pull clean cross-border nuclear & hydro imports (cheaper than fossil peakers!)
-        # FR nuclear (€42/MWh eq.) + NO hydro (€48/MWh eq.)
-        if gap > 0.001:
-            take_fr = min(gap, imp_caps["de_fr"])
-            fr_to_de = round(take_fr, 2)
-            gap = max(0.0, gap - take_fr)
-            if take_fr > 0.01:
-                marginal_unit = "import_fr"
-
-        if gap > 0.001:
-            take_no = min(gap, imp_caps["de_no"])
-            no_to_de = round(take_no, 2)
-            gap = max(0.0, gap - take_no)
-            if take_no > 0.01:
-                marginal_unit = "import_no"
-
-        # (b) Mid-merit German Lignite/Coal baseload ramp (from 10 GW floor up to 20 GW)
-        if gap > 0.001:
-            coal_mid_room = max(0.0, min(20.0, effective_avail["coal"]) - dispatched["coal"])
-            take_coal_mid = min(gap, coal_mid_room)
-            dispatched["coal"] = round(dispatched["coal"] + take_coal_mid, 2)
-            gap = max(0.0, gap - take_coal_mid)
-            if take_coal_mid > 0.01:
-                marginal_unit = "coal"
-
-        # (c) Domestic Natural Gas Peakers
-        if gap > 0.001 and effective_avail["gas"] > 0.001:
-            take_gas = min(gap, effective_avail["gas"])
-            dispatched["gas"] = round(take_gas, 2)
-            gap = max(0.0, gap - take_gas)
-            if take_gas > 0.01:
-                marginal_unit = "gas"
-
-        # (d) Strategic Hard-Coal Backup (20 GW -> 28 GW)
-        if gap > 0.001:
-            coal_peak_room = max(0.0, effective_avail["coal"] - dispatched["coal"])
-            take_coal_peak = min(gap, coal_peak_room)
-            dispatched["coal"] = round(dispatched["coal"] + take_coal_peak, 2)
-            gap = max(0.0, gap - take_coal_peak)
-            if take_coal_peak > 0.01:
-                marginal_unit = "coal"
-
-        # (e) Emergency Poland Thermal Interconnector (up to 2.0 GW)
-        if gap > 0.001:
-            take_pl = min(gap, imp_caps["de_pl"])
-            pl_to_de = round(take_pl, 2)
-            gap = max(0.0, gap - take_pl)
-            if take_pl > 0.01:
-                marginal_unit = "import_pl"
-
-        # (f) Any remaining unmet demand is true unserved load (blackout risk!)
-        unserved_load_gw = round(gap, 2)
-
+    for pid in dispatched:
+        dispatched[pid] = round(dispatched[pid], 2)
     domestic_supply_gw = round(sum(dispatched.values()), 2)
-    de_net_import_gw = round(fr_to_de + no_to_de + pl_to_de, 2)
+    de_net_import_gw = round(fr_to_de + no_to_de + pl_to_de + other_to_de, 2)
 
-    # Enforce exact 0.1 GW conservation identity:
-    # domestic_supply_gw + de_net_import_gw + unserved_load_gw == demand_gw
+    # Close rounding residue so domestic + net import + unserved == demand exactly
     balance_residual = round(demand_gw - (domestic_supply_gw + de_net_import_gw + unserved_load_gw), 2)
     if abs(balance_residual) > 0.001:
         if unserved_load_gw > 0.0:
             unserved_load_gw = round(max(0.0, unserved_load_gw + balance_residual), 2)
-        elif abs(de_net_import_gw) > 0.05:
-            fr_to_de = round(fr_to_de + balance_residual, 2)
-            de_net_import_gw = round(fr_to_de + no_to_de + pl_to_de, 2)
+        else:
+            other_to_de = round(other_to_de + balance_residual, 2)
+            de_net_import_gw = round(fr_to_de + no_to_de + pl_to_de + other_to_de, 2)
 
     total_served_gw = round(domestic_supply_gw + de_net_import_gw, 2)
 
-    # True Available Reserve Margin (Total online domestic + max import capacity - demand)
+    # Reserve margin = online domestic capacity + offered import capacity - demand
     total_domestic_avail_gw = round(sum(effective_avail.values()), 2)
     total_system_capacity_gw = round(total_domestic_avail_gw + max_net_import_gw, 2)
     reserve_margin_gw = round(total_system_capacity_gw - demand_gw, 1)
     reserve_margin_pct = round((reserve_margin_gw / max(demand_gw, 1.0)) * 100.0, 1)
 
-    # -----------------------------------------------------------------------
-    # Wholesale Clearing Price (EUR/MWh) — Realistic European EPEX SPOT Scale
-    # -----------------------------------------------------------------------
-    gas_base = float(conditions["gas_price_base_eur"])
-    coal_base = float(conditions["coal_price_base_eur"])
-    gas_util = dispatched["gas"] / max(effective_avail["gas"], 1.0) if effective_avail["gas"] > 0.1 else 1.0
-    coal_util = dispatched["coal"] / max(effective_avail["coal"], 1.0)
-
-    if de_net_import_gw < -1.0:
-        # Clean export surplus regime (Storm Zeynep / peak solar)
-        clearing_price = max(14.0, 44.0 - abs(de_net_import_gw) * 2.8)
-    elif marginal_unit in ("solar", "wind"):
-        clearing_price = 28.0
-    elif marginal_unit in ("nuclear", "hydro", "import_fr", "import_no"):
-        clearing_price = 52.0 + (fr_to_de + no_to_de) * 5.0
-    elif marginal_unit == "gas":
-        clearing_price = gas_base + gas_util * 85.0
-    elif marginal_unit in ("coal", "import_pl"):
-        if dispatched["coal"] > 20.0 or not controls["gas"]["online"]:
-            clearing_price = coal_base + coal_util * 145.0
-        else:
-            clearing_price = (coal_base * 0.78) + coal_util * 60.0
-    else:
-        clearing_price = gas_base
-
-    # Scarcity pricing curve when reserve margin tightens (< 10 GW) or unserved load occurs
-    if reserve_margin_gw < 10.0:
-        scarcity = max(0.0, (10.0 - reserve_margin_gw) * 10.5)
-        clearing_price += scarcity
-    if unserved_load_gw > 0.0:
-        clearing_price += 320.0 + unserved_load_gw * 22.0
-    clearing_price = round(_clamp(clearing_price, 12.0, 1200.0), 1)
+    # Mild scarcity adder as the margin gets thin (monotone in supply removed)
+    if unserved_load_gw <= 0.0 and reserve_margin_gw < 5.0:
+        clearing_price += (5.0 - reserve_margin_gw) * 20.0
+    clearing_price = round(_clamp(clearing_price, 0.0, PRICE_CAP_EUR), 1)
 
     # -----------------------------------------------------------------------
-    # Carbon Intensity (gCO2/kWh) — includes domestic fleet + import carbon mix
+    # Carbon Intensity (gCO2/kWh) of German generation + imports
     # -----------------------------------------------------------------------
-    # Import carbon factors: FR nuclear ~55 g, NO hydro ~24 g, PL coal ~680 g
-    import_g = (
-        max(0.0, fr_to_de) * 55.0
-        + max(0.0, no_to_de) * 24.0
-        + max(0.0, pl_to_de) * 680.0
-    )
+    import_g = sum(imports[c] * float(DE_BORDERS[c]["carbon"]) for c in DE_BORDERS)
     domestic_g = sum(
         dispatched[pid] * float(PLANT_BY_ID[pid]["emissions_g_kwh"])
         for pid in ("solar", "wind", "nuclear", "hydro", "gas", "coal")
     )
-    served_for_carbon = max(0.1, domestic_supply_gw + max(0.0, fr_to_de) + max(0.0, no_to_de) + max(0.0, pl_to_de))
+    served_for_carbon = max(0.1, domestic_supply_gw + sum(imports.values()))
     carbon_intensity = round((domestic_g + import_g) / served_for_carbon, 1)
     co2_tonnes_per_hour = int(round(total_served_gw * carbon_intensity))
 
     # -----------------------------------------------------------------------
-    # Realistic Continental Grid Frequency (Transient Nadir -> Steady State)
+    # Grid frequency: driven by generation *output* actually lost (what was running
+    # in the baseline but can no longer run) and by unmet demand -- not by idle
+    # capacity being switched off.
     # -----------------------------------------------------------------------
     lost_gw = 0.0
-    if baseline_available_domestic_gw is not None:
-        lost_gw = max(0.0, baseline_available_domestic_gw - total_domestic_avail_gw)
+    if baseline_dispatch_gw is not None:
+        lost_gw = sum(
+            max(0.0, float(baseline_dispatch_gw.get(pid, 0.0)) - effective_avail[pid]) for pid in CONTROLLABLE_PLANTS
+        )
+    lost_gw = round(lost_gw, 2)
 
     if unserved_load_gw > 0.0:
         steady_drop = min(0.65, 0.42 + unserved_load_gw * 0.015)
@@ -747,7 +817,7 @@ def _solve_merit_order(
         frequency_hz = round(50.00 - steady_drop, 2)
         frequency_nadir_hz = round(50.00 - nadir_drop, 2)
     elif lost_gw > 0.8:
-        # Sudden generator trip causes a realistic primary-reserve frequency dip before settling
+        # Sudden loss of running output: primary-reserve dip, then settles
         nadir_drop = min(0.38, 0.06 + lost_gw * 0.018 + max(0.0, 10.0 - reserve_margin_gw) * 0.008)
         steady_drop = round(nadir_drop * 0.48, 3)
         frequency_nadir_hz = round(50.00 - nadir_drop, 2)
@@ -790,9 +860,9 @@ def _solve_merit_order(
         ctrl = controls.get(pid, {"scale": 100, "online": True})
         marg_cost = spec["marginal_cost_eur"]
         if pid == "gas":
-            marg_cost = round(gas_base + gas_util * 85.0, 1)
+            marg_cost = block_max_cost.get("gas", gas_base)
         elif pid == "coal":
-            marg_cost = round(coal_base + (coal_util * 75.0 if disp > 20.0 else 0.0), 1)
+            marg_cost = block_max_cost.get("coal", coal_base)
         plants_out[pid] = {
             "id": pid,
             "name": spec["name"],
@@ -851,7 +921,16 @@ def _solve_merit_order(
     )
     flows_raw.append(("fr_it", "France", "Italy", fr_it_gw, INTERCONNECTOR_CAPS["fr_it"]))
 
-    abbr = {"Germany": "DE", "France": "FR", "Poland": "PL", "Norway": "NO", "Spain": "ES", "Italy": "IT"}
+    # 6. NL+BE+DK+CZ+AT+CH aggregated (shown in Germany's inspector, not drawn on the map)
+    if other_to_de >= 0:
+        flows_raw.append(("de_other", OTHER_NEIGHBOURS_LABEL, "Germany", round(other_to_de, 1), INTERCONNECTOR_CAPS["de_other"]))
+    else:
+        flows_raw.append(("de_other", "Germany", OTHER_NEIGHBOURS_LABEL, round(abs(other_to_de), 1), INTERCONNECTOR_CAPS["de_other"]))
+
+    abbr = {
+        "Germany": "DE", "France": "FR", "Poland": "PL", "Norway": "NO", "Spain": "ES", "Italy": "IT",
+        OTHER_NEIGHBOURS_LABEL: "NL/BE/DK/CZ/AT/CH",
+    }
     flows: list[dict[str, Any]] = []
     for fid, src, dst, gw, cap in flows_raw:
         util = round((gw / cap) * 100.0, 1) if cap > 0 else 0.0
@@ -877,8 +956,10 @@ def _solve_merit_order(
     # Net country balances (positive = exporter, negative = importer)
     country_net: dict[str, float] = {c: 0.0 for c in ("Germany", "France", "Poland", "Norway", "Spain", "Italy")}
     for fl in flows:
-        country_net[fl["from"]] += fl["gw"]
-        country_net[fl["to"]] -= fl["gw"]
+        if fl["from"] in country_net:
+            country_net[fl["from"]] += fl["gw"]
+        if fl["to"] in country_net:
+            country_net[fl["to"]] -= fl["gw"]
     # Keep Germany's exact conservation balance synced with de_net_import_gw
     country_net["Germany"] = -de_net_import_gw
 
@@ -938,6 +1019,11 @@ def _solve_merit_order(
         "total_domestic_available_gw": total_domestic_avail_gw,
         "unserved_load_gw": unserved_load_gw,
         "curtailed_gw": curtailed_gw,
+        "lost_output_gw": lost_gw,
+        "exported_gw": exported,
+        "export_bid_eur_mwh": export_bid,
+        "imports_by_border_gw": {c: round(v, 2) for c, v in imports.items()},
+        "import_caps_by_border_gw": dict(import_caps),
         "reserve_margin_gw": reserve_margin_gw,
         "reserve_margin_pct": reserve_margin_pct,
         "clearing_price_eur_mwh": clearing_price,
@@ -950,6 +1036,7 @@ def _solve_merit_order(
         "stress_label": stress_label,
         "de_net_import_gw": de_net_import_gw,
         "max_net_import_gw": max_net_import_gw,
+        "max_net_export_gw": max_net_export_gw,
         "plants": plants_out,
         "flows": flows,
         "countries": countries,
@@ -970,11 +1057,11 @@ def simulate_grid(
     base_ctrls = default_controls()
     sim_ctrls = normalize_controls(raw_controls)
 
-    baseline = _solve_merit_order(conditions, base_ctrls, baseline_available_domestic_gw=None)
+    baseline = _solve_merit_order(conditions, base_ctrls, baseline_dispatch_gw=None)
     simulated = _solve_merit_order(
         conditions,
         sim_ctrls,
-        baseline_available_domestic_gw=baseline["total_domestic_available_gw"],
+        baseline_dispatch_gw={pid: baseline["plants"][pid]["dispatched_gw"] for pid in CONTROLLABLE_PLANTS},
     )
 
     price_delta = round(simulated["clearing_price_eur_mwh"] - baseline["clearing_price_eur_mwh"], 1)

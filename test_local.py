@@ -40,7 +40,18 @@ from espresso_client import (
 )
 from guard import RateLimiter, is_admin
 from server import APP_DIR, ButterflyApp, create_server, make_handler
-from simulation import INTERCONNECTOR_CAPS, SCENARIO_ORDER, SCENARIOS, simulate_grid
+from simulation import (
+    DE_BORDERS,
+    DE_TOTAL_IMPORT_NTC_GW,
+    INTERCONNECTOR_CAPS,
+    SCENARIO_ORDER,
+    SCENARIOS,
+    _solve_merit_order,
+    build_supply_stack,
+    default_controls,
+    derive_weather_conditions,
+    simulate_grid,
+)
 from svg_compiler import (
     build_fallback_europe_map_svg,
     build_fallback_plant_svg,
@@ -109,7 +120,9 @@ class TestSimulationPhysics(unittest.TestCase):
         # Storm Zeynep: high wind, Germany becomes net exporter, low price, lignite >= 10 GW floor
         self.assertGreater(sz["plants"]["wind"]["dispatched_gw"], 35.0)
         self.assertLess(sz["de_net_import_gw"], -2.0)
-        self.assertLess(sz["clearing_price_eur_mwh"], 60.0)
+        # Surplus wind: price couples to neighbours' bid, well under the scenario's gas cost
+        self.assertLess(sz["clearing_price_eur_mwh"], 0.7 * SCENARIOS["storm_zeynep"]["gas_price_base_eur"])
+        self.assertLess(sz["clearing_price_eur_mwh"], df["clearing_price_eur_mwh"] / 3)
         self.assertGreaterEqual(sz["plants"]["coal"]["dispatched_gw"], 9.9)
 
         # Summer heatwave: strong solar + French nuclear river-cooling derating
@@ -425,7 +438,7 @@ class TestHttpServerEndToEnd(unittest.TestCase):
             {"scenario_id": "dunkelflaute", "controls": {"wind": {"scale": 50, "online": True}}},
         )
         self.assertEqual(code, 200)
-        self.assertEqual(len(sim["simulated"]["flows"]), 5)
+        self.assertEqual(len(sim["simulated"]["flows"]), 6)  # 5 drawn + aggregated other neighbours
         self.assertGreater(sim["deltas"]["price_eur_mwh"], 0.0)
 
         code, raw = self._get("/api/assets/bundle")
@@ -449,6 +462,126 @@ class TestHttpServerEndToEnd(unittest.TestCase):
         self.assertEqual(codes[6:], [429, 429])
         code, _ = self._post_json("/api/clickhouse/refresh", {"scenario_id": "nope"})
         self.assertIn(code, (404, 429))
+
+
+def _live_like_weather(scenario_id: str) -> dict:
+    """Regions shaped like the live ClickHouse rows (station pressure, p90 temperature)."""
+    live = {
+        "dunkelflaute": {"Germany": (-0.01, 1.7, 989.1), "France": (1.29, 4.42, 996.9)},
+        "storm_zeynep": {"Germany": (4.51, 12.0, 981.2), "France": (5.45, 13.25, 997.9)},
+        "summer_heatwave": {"Germany": (13.29, 35.3, 994.6), "France": (14.44, 37.1, 1001.7)},
+        "balanced_spring": {"Germany": (2.96, 7.37, 994.0), "France": (4.43, 10.9, 1015.9)},
+    }[scenario_id]
+    out = {}
+    for region, (avg_t, p90_t, press) in live.items():
+        out[region] = {
+            "region": region, "avg_temp_c": avg_t, "p90_temp_c": p90_t, "avg_pressure_hpa": press,
+            "avg_humidity_pct": 38.0, "avg_pm25": 4.0, "pressure_basis": "station",
+        }
+    return out
+
+
+class TestModelFixes(unittest.TestCase):
+    SHOCKS = [
+        {"wind": {"scale": 50, "online": True}},
+        {"wind": {"scale": 0, "online": True}},
+        {"solar": {"scale": 30, "online": True}},
+        {"nuclear": {"scale": 100, "online": False}},
+        {"hydro": {"scale": 100, "online": False}},
+        {"gas": {"scale": 100, "online": False}},
+        {"gas": {"scale": 40, "online": True}},
+        {"wind": {"scale": 50, "online": True}, "gas": {"scale": 100, "online": False}},
+        {"wind": {"scale": 20, "online": True}, "nuclear": {"scale": 100, "online": False}, "gas": {"scale": 60, "online": True}},
+    ]
+
+    def test_frequency_follows_lost_output_not_idle_capacity(self) -> None:
+        # Storm Zeynep: gas is idle in the baseline, so switching it off loses no output
+        w = _live_like_weather("storm_zeynep")
+        r = simulate_grid("storm_zeynep", {"gas": {"scale": 100, "online": False}}, w)
+        self.assertEqual(r["baseline"]["plants"]["gas"]["dispatched_gw"], 0.0)
+        self.assertEqual(r["simulated"]["lost_output_gw"], 0.0)
+        self.assertEqual(r["simulated"]["frequency_nadir_hz"], r["baseline"]["frequency_nadir_hz"])
+        # Tripping running nuclear does cause a dip
+        r2 = simulate_grid("storm_zeynep", {"nuclear": {"scale": 100, "online": False}}, w)
+        self.assertGreater(r2["simulated"]["lost_output_gw"], 3.0)
+        self.assertLess(r2["simulated"]["frequency_nadir_hz"], 50.0)
+
+    def test_station_pressure_does_not_inflate_dunkelflaute_wind(self) -> None:
+        df = simulate_grid("dunkelflaute", None, _live_like_weather("dunkelflaute"))
+        sz = simulate_grid("storm_zeynep", None, _live_like_weather("storm_zeynep"))
+        df_wind = df["baseline"]["plants"]["wind"]["available_gw"]
+        self.assertLess(df_wind, 6.0, "Dunkelflaute description says wind fell under 6 GW")
+        self.assertGreater(sz["weather_summary"]["wind_pressure_adj_gw"], 0.0, "deep low -> windier")
+        self.assertLessEqual(abs(df["weather_summary"]["wind_pressure_adj_gw"]), 0.5)
+        # Sea-level fallback snapshot is the scenario's own reference -> no adjustment
+        self.assertEqual(simulate_grid("dunkelflaute")["weather_summary"]["wind_pressure_adj_gw"], 0.0)
+
+    def test_heatwave_cooling_and_french_derate_trigger(self) -> None:
+        live = simulate_grid("summer_heatwave", None, _live_like_weather("summer_heatwave"))
+        ws = live["weather_summary"]
+        self.assertEqual(ws["high_temp_source"], "sensor_p90")
+        self.assertGreater(ws["cooling_load_gw"], 3.0)
+        self.assertGreater(ws["nuclear_thermal_derate_gw"], 1.0)
+        self.assertLess(live["baseline"]["import_caps_by_border_gw"]["FR"], 3.5)
+        # Without p90 (older cache rows): blend the 13.3 C mean with the documented 35 C high
+        no_p90 = {k: {kk: vv for kk, vv in v.items() if kk != "p90_temp_c"} for k, v in _live_like_weather("summer_heatwave").items()}
+        blended = simulate_grid("summer_heatwave", None, no_p90)["weather_summary"]
+        self.assertEqual(blended["high_temp_source"], "blend_documented")
+        self.assertGreater(blended["de_high_c"], 22.0)
+        # Winter scenarios get no cooling load
+        self.assertEqual(simulate_grid("dunkelflaute", None, _live_like_weather("dunkelflaute"))["weather_summary"]["cooling_load_gw"], 0.0)
+
+    def test_true_merit_order_cheaper_fuel_first_and_price_is_last_unit(self) -> None:
+        conds = derive_weather_conditions("dunkelflaute", _live_like_weather("dunkelflaute"))
+        ctrls = default_controls()
+        res = _solve_merit_order(conds, ctrls)
+        self.assertLess(conds["gas_price_base_eur"], conds["coal_price_base_eur"])
+        _, stack = build_supply_stack(conds, {k: float(v) for k, v in conds["available_gw"].items()})
+        # Gas CCGT (cheaper) is fully used before any flexible coal is dispatched
+        coal_above_must_run = res["plants"]["coal"]["dispatched_gw"] - conds["coal_must_run_gw"]
+        if coal_above_must_run > 0.05:
+            self.assertGreaterEqual(res["plants"]["gas"]["dispatched_gw"], 0.6 * 25.0 - 0.05)
+        # Price equals the cost of a unit in the stack (the last one needed)
+        self.assertIn(res["clearing_price_eur_mwh"], {round(u["cost"], 1) for u in stack})
+
+        # Flip the fuel costs: now coal must run before gas
+        flipped = dict(conds, gas_price_base_eur=300.0, coal_price_base_eur=150.0)
+        res2 = _solve_merit_order(flipped, ctrls)
+        self.assertGreater(res2["plants"]["coal"]["dispatched_gw"], res["plants"]["coal"]["dispatched_gw"])
+        self.assertLess(res2["plants"]["gas"]["dispatched_gw"], res["plants"]["gas"]["dispatched_gw"])
+
+    def test_removing_supply_never_lowers_price_and_energy_balances(self) -> None:
+        for sid in SCENARIO_ORDER:
+            for weather in (None, _live_like_weather(sid)):
+                base = simulate_grid(sid, None, weather)["baseline"]
+                for shock in self.SHOCKS:
+                    s = simulate_grid(sid, shock, weather)["simulated"]
+                    label = f"{sid}:{shock}:{'live' if weather else 'fallback'}"
+                    self.assertGreaterEqual(s["clearing_price_eur_mwh"], base["clearing_price_eur_mwh"] - 1e-6, label)
+                    lhs = s["domestic_supply_gw"] + s["de_net_import_gw"] + s["unserved_load_gw"]
+                    self.assertAlmostEqual(lhs, s["demand_gw"], delta=0.05, msg=label)
+                # Monotone along each plant's slider too
+                for pid in ("wind", "solar", "nuclear", "hydro", "gas"):
+                    prev = None
+                    for scale in range(150, -1, -10):
+                        price = simulate_grid(sid, {pid: {"scale": scale, "online": True}}, weather)["simulated"]["clearing_price_eur_mwh"]
+                        if prev is not None:
+                            self.assertGreaterEqual(price, prev - 1e-6, f"{sid}:{pid}@{scale}")
+                        prev = price
+
+    def test_unserved_load_triggers_scarcity_pricing(self) -> None:
+        r = simulate_grid("dunkelflaute", {"gas": {"scale": 100, "online": False}}, _live_like_weather("dunkelflaute"))["simulated"]
+        self.assertGreater(r["unserved_load_gw"], 0.0)
+        self.assertGreater(r["clearing_price_eur_mwh"], 1000.0)
+
+    def test_german_import_capacity_covers_all_neighbours(self) -> None:
+        self.assertEqual(set(DE_BORDERS), {"FR", "NO", "PL", "NL", "BE", "DK", "CZ", "AT", "CH"})
+        self.assertGreaterEqual(DE_TOTAL_IMPORT_NTC_GW, 15.0)
+        self.assertLessEqual(DE_TOTAL_IMPORT_NTC_GW, 20.0)
+        r = simulate_grid("storm_zeynep", {"wind": {"scale": 0, "online": True}})["simulated"]
+        self.assertGreater(r["de_net_import_gw"], 6.9, "more than the old FR+NO+PL ceiling")
+        other = [f for f in r["flows"] if f["id"] == "de_other"]
+        self.assertEqual(len(other), 1)
 
 
 class TestCreditLockdown(unittest.TestCase):

@@ -870,7 +870,10 @@ function applySimulation(sim) {
   // 1. Wholesale Clearing Price KPI
   $("kpi-price-val").textContent = cur.clearing_price_eur_mwh.toFixed(1);
   setDeltaPill("kpi-price-delta", deltas.price_eur_mwh, "€/MWh", true);
-  const margName = cur.marginal_unit.replace("import_", "Import ").toUpperCase();
+  const margName =
+    cur.marginal_unit === "export_coupling"
+      ? "NEIGHBOURS' BID (DE EXPORTING)"
+      : cur.marginal_unit.replace("import_", "Import ").toUpperCase();
   $("kpi-price-foot").textContent = `Marginal: ${margName} · Base €${sim.baseline.clearing_price_eur_mwh.toFixed(1)}`;
   $("kpi-price-card").classList.toggle("is-warn", cur.clearing_price_eur_mwh >= 260 && cur.clearing_price_eur_mwh < 450);
   $("kpi-price-card").classList.toggle("is-crit", cur.clearing_price_eur_mwh >= 450);
