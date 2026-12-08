@@ -494,7 +494,7 @@ class TestHttpServerEndToEnd(unittest.TestCase):
 
         code, sim = self._post_json(
             "/api/simulate",
-            {"scenario_id": "dunkelflaute", "controls": {"wind": {"scale": 50, "online": True}}},
+            {"scenario_id": "storm_zeynep", "controls": {"wind": {"scale": 50, "online": True}}},
         )
         self.assertEqual(code, 200)
         self.assertEqual(len(sim["simulated"]["flows"]), 6)  # 5 drawn + aggregated other neighbours
@@ -594,20 +594,20 @@ class TestModelFixes(unittest.TestCase):
         conds = derive_weather_conditions("dunkelflaute", _live_like_weather("dunkelflaute"))
         ctrls = default_controls()
         res = _solve_merit_order(conds, ctrls)
-        self.assertLess(conds["gas_price_base_eur"], conds["coal_price_base_eur"])
+        # 2022 fuel prices: coal plants were cheaper to run than gas
+        self.assertLess(conds["coal_price_base_eur"], conds["gas_price_base_eur"])
         _, stack = build_supply_stack(conds, {k: float(v) for k, v in conds["available_gw"].items()})
-        # Gas CCGT (cheaper) is fully used before any flexible coal is dispatched
-        coal_above_must_run = res["plants"]["coal"]["dispatched_gw"] - conds["coal_must_run_gw"]
-        if coal_above_must_run > 0.05:
-            self.assertGreaterEqual(res["plants"]["gas"]["dispatched_gw"], 0.6 * 25.0 - 0.05)
+        # Cheaper flexible coal is dispatched before the gas fleet sets the price
+        self.assertEqual(res["marginal_unit"], "gas")
+        self.assertGreater(res["plants"]["coal"]["dispatched_gw"], conds["coal_must_run_gw"])
         # Price equals the cost of a unit in the stack (the last one needed)
         self.assertIn(res["clearing_price_eur_mwh"], {round(u["cost"], 1) for u in stack})
 
-        # Flip the fuel costs: now coal must run before gas
-        flipped = dict(conds, gas_price_base_eur=300.0, coal_price_base_eur=150.0)
+        # Flip the fuel costs: now gas must run before coal
+        flipped = dict(conds, gas_price_base_eur=150.0, coal_price_base_eur=300.0)
         res2 = _solve_merit_order(flipped, ctrls)
-        self.assertGreater(res2["plants"]["coal"]["dispatched_gw"], res["plants"]["coal"]["dispatched_gw"])
-        self.assertLess(res2["plants"]["gas"]["dispatched_gw"], res["plants"]["gas"]["dispatched_gw"])
+        self.assertLess(res2["plants"]["coal"]["dispatched_gw"], res["plants"]["coal"]["dispatched_gw"])
+        self.assertGreater(res2["plants"]["gas"]["dispatched_gw"], res["plants"]["gas"]["dispatched_gw"])
 
     def test_removing_supply_never_lowers_price_and_energy_balances(self) -> None:
         for sid in SCENARIO_ORDER:

@@ -43,7 +43,7 @@
 Butterfly runs a deterministic, **simplified merit-order dispatch** for Germany in `< 1 ms`. The parameters are **illustrative**: round numbers inspired by ENTSO-E, Fraunhofer ISE Energy-Charts and IPCC lifecycle emission figures. They are not calibrated to market data.
 
 1. A 10 GW must-run lignite floor always runs.
-2. Every other unit is sorted by marginal cost and dispatched cheapest-first until German demand is met: renewables, nuclear, hydro, gas (CCGT block, then OCGT peakers), coal blocks, and import offers from 9 neighbours. Gas and coal costs come from each scenario, so whichever fuel is cheaper runs first.
+2. Every other unit is sorted by marginal cost and dispatched cheapest-first until German demand is met: renewables, nuclear, hydro, coal blocks, gas (CCGT block, then OCGT peakers), and import offers from 9 neighbours. Gas and coal costs come from each scenario; in all four 2022–23 scenarios coal is cheaper to run (as it was during the gas crisis), so gas usually sets the price. Swap the costs and the order flips automatically.
 3. **Price = marginal cost of the last unit needed.** When Germany has surplus, it exports up to the border limits and the price couples to the neighbours' bid. When load can't be met, scarcity pricing applies.
 4. Grid frequency reacts to running output that is actually lost and to unmet demand, not to idle capacity being switched off.
 

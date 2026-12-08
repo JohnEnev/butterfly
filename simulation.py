@@ -50,8 +50,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "documented_high_c": -1.0,
         # Wide-area cold calm: neighbours are short too, so only part of the NTC is offered
         "import_availability": 0.55,
-        "gas_price_base_eur": 245.0,
-        "coal_price_base_eur": 295.0,
+        "gas_price_base_eur": 295.0,
+        "coal_price_base_eur": 245.0,
         "fallback_weather": {
             "Germany": {
                 "region": "Germany",
@@ -114,8 +114,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "wind_base_gw": 42.5,
         "documented_high_c": 10.0,
         "import_availability": 1.0,
-        "gas_price_base_eur": 125.0,
-        "coal_price_base_eur": 155.0,
+        "gas_price_base_eur": 155.0,
+        "coal_price_base_eur": 125.0,
         "fallback_weather": {
             "Germany": {
                 "region": "Germany",
@@ -175,8 +175,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "wind_base_gw": 12.6,
         "documented_high_c": 35.0,
         "import_availability": 0.85,
-        "gas_price_base_eur": 195.0,
-        "coal_price_base_eur": 235.0,
+        "gas_price_base_eur": 235.0,
+        "coal_price_base_eur": 195.0,
         "fallback_weather": {
             "Germany": {
                 "region": "Germany",
@@ -236,8 +236,8 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "wind_base_gw": 23.0,
         "documented_high_c": 7.0,
         "import_availability": 0.85,
-        "gas_price_base_eur": 120.0,
-        "coal_price_base_eur": 152.0,
+        "gas_price_base_eur": 152.0,
+        "coal_price_base_eur": 120.0,
         "fallback_weather": {
             "Germany": {
                 "region": "Germany",
