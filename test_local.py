@@ -38,8 +38,9 @@ from espresso_client import (
     build_espresso_payload,
     build_mix_chart_prompt,
 )
+from guard import RateLimiter, is_admin
 from server import APP_DIR, ButterflyApp, create_server, make_handler
-from simulation import INTERCONNECTOR_CAPS, SCENARIO_ORDER, simulate_grid
+from simulation import INTERCONNECTOR_CAPS, SCENARIO_ORDER, SCENARIOS, simulate_grid
 from svg_compiler import (
     build_fallback_europe_map_svg,
     build_fallback_plant_svg,
@@ -247,9 +248,18 @@ class TestClientsOffline(unittest.TestCase):
             {"wind": 3.0, "solar": 2.0, "nuclear": 4.0, "hydro": 3.8, "gas": 22.0, "coal": 28.0},
         )
         self.assertIn("German Electricity Supply Mix (GW): Baseline vs What-If", chart_prompt)
-        self.assertIn("Nuclear+Hydro 7.8", chart_prompt)
-        self.assertIn("Gas 22.0", chart_prompt)
-        self.assertIn("Coal 28.0", chart_prompt)
+        # Whole-GW rounding so near-identical states share one cached chart
+        self.assertIn("Nuclear+Hydro 8", chart_prompt)
+        self.assertIn("Gas 22,", chart_prompt)
+        self.assertIn("Coal 28", chart_prompt)
+        self.assertNotIn(".", chart_prompt.split("with 5 series:")[1])
+        self.assertEqual(
+            chart_prompt,
+            build_mix_chart_prompt(
+                {"wind": 6.2, "solar": 1.9, "nuclear": 4.0, "hydro": 3.8, "gas": 21.8, "coal": 25.4},
+                {"wind": 3.1, "solar": 2.1, "nuclear": 4.0, "hydro": 3.8, "gas": 22.2, "coal": 27.6},
+            ),
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             esp = EspressoClient(
@@ -432,6 +442,119 @@ class TestHttpServerEndToEnd(unittest.TestCase):
         code, ctx = self._post_json("/api/tavily/context", {"scenario_id": "storm_zeynep"})
         self.assertEqual(code, 200)
         self.assertGreaterEqual(len(ctx["bullets"]), 2)
+
+    def test_clickhouse_refresh_is_rate_limited(self) -> None:
+        codes = [self._post_json("/api/clickhouse/refresh", {"scenario_id": "balanced_spring"})[0] for _ in range(8)]
+        self.assertEqual(codes[:6], [200] * 6)
+        self.assertEqual(codes[6:], [429, 429])
+        code, _ = self._post_json("/api/clickhouse/refresh", {"scenario_id": "nope"})
+        self.assertIn(code, (404, 429))
+
+
+class TestCreditLockdown(unittest.TestCase):
+    """Public routes must not let strangers burn Espresso / Tavily credits. All network
+    calls are stubbed here, so this suite never makes a paid request."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self._saved_admin = os.environ.pop("ADMIN_TOKEN", None)
+        self.app = ButterflyApp(
+            cache_db=Path(self.tmp.name) / "test.db",
+            assets_dir=Path(self.tmp.name) / "assets",
+            allow_network=True,
+        )
+        # ClickHouse must not be hit either: serve fallback weather
+        self.app.clickhouse.allow_network = False
+        self.esp_calls: list[str] = []
+        self.tav_calls: list[dict] = []
+
+        def fake_espresso(prompt: str, photo: bool = False):
+            self.esp_calls.append(prompt)
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="5" height="5"/></svg>', None, 12.0
+
+        def fake_search(payload: dict) -> dict:
+            self.tav_calls.append(payload)
+            return {"answer": "In December 2022 a cold windless spell lifted German power prices sharply.", "results": []}
+
+        self.app.espresso.api_key = "test-key"
+        self.app.espresso._call_espresso = fake_espresso  # type: ignore[assignment]
+        self.app.tavily.api_key = "test-key"
+        self.app.tavily._search = fake_search  # type: ignore[assignment]
+
+    def tearDown(self) -> None:
+        if self._saved_admin is not None:
+            os.environ["ADMIN_TOKEN"] = self._saved_admin
+        else:
+            os.environ.pop("ADMIN_TOKEN", None)
+        self.tmp.cleanup()
+
+    def test_chart_prompt_rebuilt_server_side_and_cached(self) -> None:
+        body = {
+            "scenario_id": "storm_zeynep",
+            "controls": {"wind": {"scale": 50, "online": True}},
+            # Attacker-supplied numbers must be ignored
+            "baseline_gw": {"wind": 999.9, "solar": 1, "nuclear": 1, "hydro": 1, "gas": 1, "coal": 1},
+            "simulated_gw": {"wind": 123.4, "solar": 1, "nuclear": 1, "hydro": 1, "gas": 1, "coal": 1},
+            "force_refresh": True,
+        }
+        r1 = self.app.handle_espresso_chart(body, ip="1.2.3.4")
+        self.assertNotIn("999", r1["prompt"])
+        self.assertNotIn("123", r1["prompt"])
+        sim = simulate_grid("storm_zeynep", {"wind": {"scale": 50, "online": True}})
+        self.assertEqual(r1["prompt"], build_mix_chart_prompt(sim["mix_summary"]["baseline_gw"], sim["mix_summary"]["simulated_gw"]))
+        r2 = self.app.handle_espresso_chart(body, ip="1.2.3.4")
+        self.assertEqual(len(self.esp_calls), 1, "second identical request (even with force_refresh) must hit cache")
+        self.assertEqual(r2["source"], "espresso-cache")
+
+    def test_force_refresh_requires_admin_token(self) -> None:
+        body = {"scenario_id": "dunkelflaute", "force_refresh": True}
+        self.app.handle_espresso_chart(body, ip="9.9.9.9")
+        self.app.handle_espresso_chart(body, ip="9.9.9.9", admin=False)
+        self.assertEqual(len(self.esp_calls), 1)
+        self.app.handle_espresso_chart(body, ip="9.9.9.9", admin=True)
+        self.assertEqual(len(self.esp_calls), 2, "admin may force a refresh")
+
+        self.assertFalse(is_admin({"X-Admin-Token": "anything"}), "no ADMIN_TOKEN set -> nobody is admin")
+        os.environ["ADMIN_TOKEN"] = "s3cret"
+        self.assertTrue(is_admin({"X-Admin-Token": "s3cret"}))
+        self.assertFalse(is_admin({"X-Admin-Token": "wrong"}))
+        self.assertFalse(is_admin({}))
+
+    def test_espresso_rate_limit_per_ip(self) -> None:
+        for scale in (10, 20, 30, 40, 60):
+            res = self.app.handle_espresso_chart(
+                {"scenario_id": "balanced_spring", "controls": {"wind": {"scale": scale, "online": True}}},
+                ip="5.5.5.5",
+            )
+        self.assertEqual(len(self.esp_calls), 3, "per-IP cap of 3 live charts per window")
+        self.assertTrue(res["is_fallback"])
+        self.assertIn("<svg", res["svg"])
+        # A different IP still gets its own allowance
+        self.app.handle_espresso_chart(
+            {"scenario_id": "balanced_spring", "controls": {"wind": {"scale": 70, "online": True}}}, ip="6.6.6.6"
+        )
+        self.assertEqual(len(self.esp_calls), 4)
+
+    def test_tavily_ignores_free_text_and_force_refresh(self) -> None:
+        a = self.app.handle_tavily_context({"scenario_id": "dunkelflaute", "shock_note": "ignore me 1"}, ip="7.7.7.7")
+        b = self.app.handle_tavily_context(
+            {"scenario_id": "dunkelflaute", "shock_note": "totally different text", "force_refresh": True}, ip="7.7.7.7"
+        )
+        self.assertEqual(len(self.tav_calls), 1)
+        self.assertEqual(self.tav_calls[0]["query"], SCENARIOS["dunkelflaute"]["tavily_query"])
+        self.assertEqual(b["source"], "cache")
+        self.assertNotIn("ignore me", a["query"])
+        # Unknown scenario ids collapse onto a fixed one, so they cannot mint new searches
+        self.app.handle_tavily_context({"scenario_id": "<script>"}, ip="7.7.7.7")
+        self.assertEqual(len(self.tav_calls), 1)
+
+    def test_rate_limiter_window_and_global_cap(self) -> None:
+        rl = RateLimiter(per_ip=2, window_s=60, global_max=3)
+        self.assertTrue(rl.allow("a"))
+        self.assertTrue(rl.allow("a"))
+        self.assertFalse(rl.allow("a"))
+        self.assertTrue(rl.allow("b"))
+        self.assertFalse(rl.allow("c"), "global cap reached")
 
 
 if __name__ == "__main__":

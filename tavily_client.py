@@ -15,7 +15,7 @@ import os
 import re
 import time
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from clickhouse_client import LocalCache, load_dotenv
 from simulation import get_scenario
@@ -176,6 +176,17 @@ class TavilyClient:
         self.cache = cache or LocalCache()
         self.allow_network = allow_network
 
+    def _search(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The single paid network call (isolated so tests can stub it)."""
+        req = urllib.request.Request(
+            TAVILY_ENDPOINT,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def _clean_cached_payload(self, cached: dict[str, Any], scenario_id: str) -> dict[str, Any]:
         cleaned_sources = [
             s for s in (cached.get("sources") or []) if not _is_blocked_url(str(s.get("url", "")))
@@ -194,13 +205,14 @@ class TavilyClient:
     def get_grid_context(
         self,
         scenario_id: str,
-        shock_note: str = "",
         force_refresh: bool = False,
+        live_gate: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        """One fixed, server-defined query per scenario (no client free text reaches Tavily),
+        so at most 4 distinct searches can ever be made and all are served from cache."""
         sc = get_scenario(scenario_id)
-        base_query = sc["tavily_query"]
-        query = f"{base_query} {shock_note}".strip() if shock_note else base_query
-        digest = hashlib.sha256(f"{sc['id']}|{shock_note.strip().lower()}".encode("utf-8")).hexdigest()[:16]
+        query = sc["tavily_query"]
+        digest = hashlib.sha256(f"{sc['id']}|".encode("utf-8")).hexdigest()[:16]
         cache_key = f"tavily_v2:{digest}"
         legacy_key = f"tavily_v1:{digest}"
 
@@ -209,7 +221,9 @@ class TavilyClient:
             if cached:
                 return self._clean_cached_payload(cached, sc["id"])
 
-        if self.allow_network and self.api_key:
+        if self.allow_network and self.api_key and live_gate is not None and not live_gate():
+            err_msg = "Live search rate limit reached"
+        elif self.allow_network and self.api_key:
             payload = {
                 "api_key": self.api_key,
                 "query": query,
@@ -217,16 +231,9 @@ class TavilyClient:
                 "include_answer": True,
                 "max_results": 5,
             }
-            req = urllib.request.Request(
-                TAVILY_ENDPOINT,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
             t0 = time.monotonic()
             try:
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
+                body = self._search(payload)
                 elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 results = [
                     {

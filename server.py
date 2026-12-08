@@ -13,9 +13,13 @@ Routes:
   GET  /api/scenario/<id>          -> ClickHouse weather telemetry + baseline simulation
   POST /api/simulate               -> instant (<1ms) merit-order what-if simulation
   GET  /api/assets/bundle          -> compiled Europe map + 5 semantic plant SVGs/PNGs
-  POST /api/espresso/chart         -> live on-demand Espresso stacked-bar energy mix SVG
-  POST /api/tavily/context         -> clean 2-3 bullet real-world grid context
-  POST /api/clickhouse/refresh     -> force live ClickHouse re-query for a scenario
+  POST /api/espresso/chart         -> Espresso stacked-bar mix SVG (prompt rebuilt server-side)
+  POST /api/tavily/context         -> clean 2-3 bullet real-world grid context (fixed query/scenario)
+  POST /api/clickhouse/refresh     -> force live ClickHouse re-query for a scenario (rate-limited)
+
+Credit protection: client `force_refresh` is honoured only with an `X-Admin-Token` header
+matching the ADMIN_TOKEN env var; cache misses that would call Espresso / Tavily are
+rate-limited per IP (see guard.py).
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from typing import Any
 
 from clickhouse_client import APP_DIR, ClickHouseClient, LocalCache, load_dotenv
 from espresso_client import DEFAULT_ASSETS_DIR, EspressoClient
+from guard import build_limiters, client_ip, is_admin
 from simulation import (
     PLANT_SPECS,
     SCENARIOS,
@@ -64,6 +69,14 @@ class ButterflyApp:
             cache=self.cache, assets_dir=self.assets_dir, allow_network=allow_network
         )
         self.tavily = TavilyClient(cache=self.cache, allow_network=allow_network)
+        self.limiters = build_limiters()
+
+    def _gate(self, kind: str, ip: str, admin: bool):
+        """Lazy gate: only consumes a rate-limit slot when a paid call is actually about to happen."""
+        if admin:
+            return lambda: True
+        limiter = self.limiters[kind]
+        return lambda: limiter.allow(ip)
 
     def handle_health(self) -> dict[str, Any]:
         return {
@@ -140,35 +153,36 @@ class ButterflyApp:
     def handle_assets_bundle(self) -> dict[str, Any]:
         return self.espresso.get_bundle()
 
-    def handle_espresso_chart(self, body: dict[str, Any]) -> dict[str, Any]:
-        scenario_id = str(body.get("scenario_id") or "dunkelflaute")
-        sc = get_scenario(scenario_id)
-        baseline_gw = body.get("baseline_gw")
-        simulated_gw = body.get("simulated_gw")
-        if not isinstance(baseline_gw, dict) or not isinstance(simulated_gw, dict):
-            sim = self.handle_simulate(
-                {"scenario_id": scenario_id, "controls": body.get("controls")}
-            )
-            baseline_gw = sim["mix_summary"]["baseline_gw"]
-            simulated_gw = sim["mix_summary"]["simulated_gw"]
-        force_refresh = bool(body.get("force_refresh", False))
-        return self.espresso.generate_mix_chart(
-            baseline_gw=baseline_gw,
-            simulated_gw=simulated_gw,
-            scenario_name=sc["name"],
-            force_refresh=force_refresh,
-        )
-
-    def handle_tavily_context(self, body: dict[str, Any]) -> dict[str, Any]:
+    def handle_espresso_chart(
+        self, body: dict[str, Any], ip: str = "local", admin: bool = False
+    ) -> dict[str, Any]:
+        """Chart prompt is always rebuilt server-side from scenario + controls; client-supplied
+        GW numbers are ignored so strangers cannot mint arbitrary (uncacheable) prompts."""
         scenario_id = str(body.get("scenario_id") or "dunkelflaute")
         if scenario_id not in SCENARIOS:
             scenario_id = "dunkelflaute"
-        shock_note = str(body.get("shock_note") or "").strip()[:120]
-        force_refresh = bool(body.get("force_refresh", False))
+        sc = get_scenario(scenario_id)
+        sim = self.handle_simulate({"scenario_id": scenario_id, "controls": body.get("controls")})
+        return self.espresso.generate_mix_chart(
+            baseline_gw=sim["mix_summary"]["baseline_gw"],
+            simulated_gw=sim["mix_summary"]["simulated_gw"],
+            scenario_name=sc["name"],
+            force_refresh=admin and bool(body.get("force_refresh", False)),
+            live_gate=self._gate("espresso", ip, admin),
+        )
+
+    def handle_tavily_context(
+        self, body: dict[str, Any], ip: str = "local", admin: bool = False
+    ) -> dict[str, Any]:
+        """Only the scenario id selects the (fixed, server-side) query; any `shock_note`
+        or other free text from the client is ignored."""
+        scenario_id = str(body.get("scenario_id") or "dunkelflaute")
+        if scenario_id not in SCENARIOS:
+            scenario_id = "dunkelflaute"
         return self.tavily.get_grid_context(
             scenario_id=scenario_id,
-            shock_note=shock_note,
-            force_refresh=force_refresh,
+            force_refresh=admin and bool(body.get("force_refresh", False)),
+            live_gate=self._gate("tavily", ip, admin),
         )
 
 
@@ -282,7 +296,8 @@ def make_handler(app: ButterflyApp) -> type[BaseHTTPRequestHandler]:
                 if path.startswith("/api/scenario/"):
                     scenario_id = path[len("/api/scenario/") :].strip("/")
                     qs = urllib.parse.parse_qs(parsed.query)
-                    force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    # Cache bypass via query string is admin-only
+                    force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes") and is_admin(self.headers)
                     self._send_json(
                         HTTPStatus.OK,
                         app.handle_scenario_detail(scenario_id, force_refresh=force),
@@ -303,6 +318,8 @@ def make_handler(app: ButterflyApp) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             body = self._read_json_body()
+            admin = is_admin(self.headers)
+            ip = client_ip(self)
 
             try:
                 if path == "/api/simulate":
@@ -310,15 +327,23 @@ def make_handler(app: ButterflyApp) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/espresso/chart":
-                    self._send_json(HTTPStatus.OK, app.handle_espresso_chart(body))
+                    self._send_json(HTTPStatus.OK, app.handle_espresso_chart(body, ip=ip, admin=admin))
                     return
 
                 if path == "/api/tavily/context":
-                    self._send_json(HTTPStatus.OK, app.handle_tavily_context(body))
+                    self._send_json(HTTPStatus.OK, app.handle_tavily_context(body, ip=ip, admin=admin))
                     return
 
                 if path == "/api/clickhouse/refresh":
                     scenario_id = str(body.get("scenario_id") or "dunkelflaute")
+                    if scenario_id not in SCENARIOS:
+                        raise KeyError(f"Unknown scenario_id: {scenario_id}")
+                    if not admin and not app.limiters["clickhouse"].allow(ip):
+                        self._send_json(
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            {"error": "Too many live ClickHouse queries from this address; try again in a few minutes."},
+                        )
+                        return
                     self._send_json(
                         HTTPStatus.OK,
                         app.handle_scenario_detail(scenario_id, force_refresh=True),

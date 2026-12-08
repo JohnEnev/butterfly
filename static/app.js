@@ -171,7 +171,7 @@ function bindStaticEvents() {
   });
 
   $("generate-espresso-chart-btn").addEventListener("click", generateLiveEspressoChart);
-  $("refresh-tavily-btn").addEventListener("click", () => loadTavilyContext(true));
+  $("refresh-tavily-btn").addEventListener("click", () => loadTavilyContext());
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +277,7 @@ async function loadScenario(scenarioId) {
   renderClickHouseTelemetry(data.weather);
   renderWeatherCards(data.weather);
   applySimulation(data.simulation);
-  loadTavilyContext(false);
+  loadTavilyContext();
 }
 
 async function runSimulation() {
@@ -1072,8 +1072,7 @@ async function generateLiveEspressoChart() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         scenario_id: state.activeScenarioId,
-        baseline_gw: state.simulation.mix_summary.baseline_gw,
-        simulated_gw: state.simulation.mix_summary.simulated_gw,
+        controls: state.controls,
       }),
     });
     canvasEl.innerHTML = res.svg;
@@ -1106,13 +1105,10 @@ async function generateLiveEspressoChart() {
 // Tavily Live Grid Context (`POST /api/tavily/context`)
 // ---------------------------------------------------------------------------
 
-async function loadTavilyContext(forceRefresh = false) {
+async function loadTavilyContext() {
   const bulletsEl = $("tavily-bullets");
   const linksEl = $("tavily-links");
   const metaEl = $("tavily-meta");
-
-  const offlineNames = PLANT_ORDER.filter((pid) => !state.controls[pid].online);
-  const shockNote = offlineNames.length > 0 ? `${offlineNames.join(" ")} outage` : "";
 
   metaEl.textContent = "Fetching…";
   try {
@@ -1121,8 +1117,6 @@ async function loadTavilyContext(forceRefresh = false) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         scenario_id: state.activeScenarioId,
-        shock_note: shockNote,
-        force_refresh: forceRefresh,
       }),
     });
 

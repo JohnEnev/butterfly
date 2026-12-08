@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from clickhouse_client import APP_DIR, LocalCache, load_dotenv
 from svg_compiler import (
@@ -95,6 +95,13 @@ def build_espresso_payload(prompt: str, photo: bool = False) -> dict[str, Any]:
     return payload
 
 
+def _gw_int(d: dict[str, float], key: str) -> int:
+    try:
+        return int(round(float(d.get(key, 0.0) or 0.0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def build_mix_chart_prompt(
     baseline_gw: dict[str, float],
     simulated_gw: dict[str, float],
@@ -103,20 +110,25 @@ def build_mix_chart_prompt(
     Build exact data-grounded stacked bar chart prompt for Espresso using 5 crisp
     series (Wind, Solar, Nuclear+Hydro, Gas, Coal) so Gas & Coal are never collapsed
     into an 'Other' legend bucket.
-    """
-    def _v(d: dict[str, float], key: str) -> float:
-        return round(float(d.get(key, 0.0)), 1)
 
-    b_nh = round(_v(baseline_gw, "nuclear") + _v(baseline_gw, "hydro"), 1)
-    s_nh = round(_v(simulated_gw, "nuclear") + _v(simulated_gw, "hydro"), 1)
+    Values are rounded to whole GW so near-identical what-if states share one cached
+    chart (and one paid Espresso call) instead of each 0.1 GW wobble missing the cache.
+    """
+    def _nh(d: dict[str, float]) -> int:
+        try:
+            return int(round(float(d.get("nuclear", 0.0) or 0.0) + float(d.get("hydro", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _series(d: dict[str, float]) -> str:
+        return (
+            f"Wind {_gw_int(d, 'wind')}, Solar {_gw_int(d, 'solar')}, Nuclear+Hydro {_nh(d)}, "
+            f"Gas {_gw_int(d, 'gas')}, Coal {_gw_int(d, 'coal')}"
+        )
 
     return (
         "stacked bar chart titled 'German Electricity Supply Mix (GW): Baseline vs What-If' "
-        "with 5 series: "
-        f"Baseline Wind {_v(baseline_gw, 'wind'):.1f}, Solar {_v(baseline_gw, 'solar'):.1f}, "
-        f"Nuclear+Hydro {b_nh:.1f}, Gas {_v(baseline_gw, 'gas'):.1f}, Coal {_v(baseline_gw, 'coal'):.1f}; "
-        f"What-If Wind {_v(simulated_gw, 'wind'):.1f}, Solar {_v(simulated_gw, 'solar'):.1f}, "
-        f"Nuclear+Hydro {s_nh:.1f}, Gas {_v(simulated_gw, 'gas'):.1f}, Coal {_v(simulated_gw, 'coal'):.1f}"
+        f"with 5 series: Baseline {_series(baseline_gw)}; What-If {_series(simulated_gw)}"
     )
 
 
@@ -354,7 +366,10 @@ class EspressoClient:
         simulated_gw: dict[str, float],
         scenario_name: str = "European Grid Mix",
         force_refresh: bool = False,
+        live_gate: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        """Return a cached chart if one exists for this exact prompt; otherwise make one
+        live Espresso call, but only if `live_gate()` (rate limiter) allows it."""
         prompt = build_mix_chart_prompt(baseline_gw, simulated_gw)
         p_hash = _prompt_hash("chart", prompt, photo=False)
         cache_key = f"chart:{p_hash}"
@@ -381,7 +396,9 @@ class EspressoClient:
                         "viewBox": compiled["viewBox"],
                     }
 
-        if self.allow_network and self.api_key:
+        if self.allow_network and self.api_key and live_gate is not None and not live_gate():
+            err_msg = "Live chart rate limit reached; showing the instant vector chart instead"
+        elif self.allow_network and self.api_key:
             try:
                 raw_svg, _, latency_ms = self._call_espresso(prompt, photo=False)
                 svg_file = f"chart_{p_hash}.svg"
