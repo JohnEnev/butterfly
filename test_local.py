@@ -311,6 +311,25 @@ class TestClientsOffline(unittest.TestCase):
             self.assertGreaterEqual(len(ctx["bullets"]), 2)
             self.assertGreaterEqual(len(ctx["sources"]), 1)
 
+    def test_social_sharing_meta_and_og_image(self) -> None:
+        import struct
+
+        html_text = (APP_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        for needle in (
+            '<meta name="description"',
+            'property="og:title"',
+            'property="og:description"',
+            'property="og:url" content="https://butterfly-dusky.vercel.app/"',
+            'property="og:image" content="https://butterfly-dusky.vercel.app/static/og.png"',
+            'name="twitter:card" content="summary_large_image"',
+            'rel="icon"',
+        ):
+            self.assertIn(needle, html_text)
+        og = (APP_DIR / "static" / "og.png").read_bytes()
+        self.assertEqual(og[:8], b"\x89PNG\r\n\x1a\n")
+        width, height = struct.unpack(">II", og[16:24])
+        self.assertEqual((width, height), (1200, 630))
+
     def test_no_sqlite_in_ui_files(self) -> None:
         static_dir = APP_DIR / "static"
         for name in ("index.html", "styles.css", "app.js"):
